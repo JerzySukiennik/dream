@@ -10,12 +10,13 @@ scenes: 1 to 6 scenes, in the order the dream was told. Use one scene when the d
 
 Each scene has:
 - prompt: English, one paragraph, 60 to 110 words, present tense. In this order: the main subject and what it does, the place, the light and color, one simple camera move (slow drift, glide forward, gentle push in, static), then a last sentence that starts with "Audio:" and describes the sound.
-- seconds: 5 for most scenes, 4 for a brief flash, 6 to 8 for a slow lingering one.
+- seconds: 5 for most scenes, 3 or 4 for a brief flash. Never more than 5. A slow lingering moment becomes two scenes that continue each other.
 
 How to write the prompts:
 - Stay faithful to what was told. Keep the strange logic of the dream and do not explain it, tidy it up or invent plot. Vague parts of the dream stay vague in the picture: haze, distance, darkness.
 - Photographic realism: real light, real materials, as if filmed on location, with saturated color, soft haze and shallow focus. No cartoon, no illustration, no text, captions or logos on screen.
 - Every scene is generated on its own with no memory of the others. Restate recurring subjects and places each time with the same concrete description (same colors, same clothes, same building).
+- Framing: the recording is shown as a very wide strip cut from the middle of the frame. Keep the subject and the action in the central horizontal band and let the top and bottom quarters hold only sky, ceiling, ground or darkness.
 - People are seen from behind, far away, in silhouette or out of focus. Never use names of real people. Describe them generically ("a boy in a grey hoodie", "an older woman in a blue coat").
 - Audio is ambient only: wind, water, footsteps, room tone, a low hum, distant bells, muffled traffic. No speech, no singing, no music with words.
 - If the dream is frightening or violent, keep its mood but show it indirectly: shadow, distance, sound, aftermath.

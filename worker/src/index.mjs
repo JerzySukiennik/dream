@@ -1,8 +1,9 @@
-// Dream API: password-protected dream journal, speech-to-text, scene writing with Claude, and the queue a Kaggle GPU runner drains. Keys stay in the Worker.
+// Dream API: password-protected dream journal, speech-to-text, scene writing with Claude, and film rendering scene by scene (LTX-2.5 Space first, Kaggle GPU runner as the second engine). Keys stay in the Worker.
 
 import Anthropic from '@anthropic-ai/sdk';
 import { SYSTEM, DREAM_SCHEMA } from './prompt.mjs';
 import { pushRunner, runnerStatus, gpuQuota, hasKaggle } from './kaggle.mjs';
+import { renderScene, hasSpace, sceneSeconds, SCENE_SIZE } from './space.mjs';
 
 const MODEL = 'claude-opus-5-5';
 const STT_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
@@ -14,6 +15,11 @@ const QUEUE_LIMIT_MS = 45 * 60000;
 const RUN_LIMIT_MS = 4 * 3600000;
 const MAX_AUDIO = 15 * 1024 * 1024;
 const MAX_VIDEO = 24 * 1024 * 1024;
+const MAX_POSTER = 400 * 1024;
+const MAX_SCENES = 6;
+const LOCK_MS = 300000;
+const ON_KAGGLE = `media LIKE '%"engine":"kaggle"%'`;
+const ON_SPACE = `(media IS NULL OR media NOT LIKE '%"engine":"kaggle"%')`;
 
 const SCHEMA_SQL = [
   'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)',
@@ -249,7 +255,7 @@ async function runnerInfo(env) {
 
 async function ensureRunner(env) {
   if (!hasKaggle(env)) return;
-  const busy = await env.DB.prepare("SELECT COUNT(*) AS n FROM dreams WHERE status IN ('queued', 'running')").first();
+  const busy = await env.DB.prepare(`SELECT COUNT(*) AS n FROM dreams WHERE status IN ('queued', 'running') AND ${ON_KAGGLE}`).first();
   if (!busy.n) return;
   const now = Date.now();
   const m = await metaAll(env);
@@ -260,15 +266,15 @@ async function ensureRunner(env) {
   const age = now - Number(m.runner_pushed || 0);
   const waiting = st === 'QUEUED' || st === 'UNKNOWN' || st === 'NEW_SCRIPT' || st === 'CANCEL_REQUESTED';
   if ((waiting && age < QUEUE_LIMIT_MS) || (st === 'RUNNING' && age < RUN_LIMIT_MS)) return;
-  await env.DB.prepare("UPDATE dreams SET status = 'failed', error = 'Generowanie przerwało się dwa razy z rzędu.' WHERE status = 'running' AND attempts >= 2").run();
-  await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ? WHERE status = 'running'").bind(now).run();
+  await env.DB.prepare(`UPDATE dreams SET status = 'failed', error = 'Generowanie przerwało się dwa razy z rzędu.' WHERE status = 'running' AND attempts >= 2 AND ${ON_KAGGLE}`).run();
+  await env.DB.prepare(`UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ? WHERE status = 'running' AND ${ON_KAGGLE}`).bind(now).run();
   const streak = Number(m.push_streak || 0);
   if (streak >= 3) {
-    await env.DB.prepare("UPDATE dreams SET status = 'failed', error = 'Kaggle nie daje teraz karty graficznej. Spróbuj później.' WHERE status = 'queued'").run();
+    await env.DB.prepare(`UPDATE dreams SET status = 'failed', error = 'Kaggle nie daje teraz karty graficznej. Spróbuj później.' WHERE status = 'queued' AND ${ON_KAGGLE}`).run();
     await metaSet(env, 'push_streak', 0);
     return;
   }
-  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM dreams WHERE status = 'queued'").first();
+  const left = await env.DB.prepare(`SELECT COUNT(*) AS n FROM dreams WHERE status = 'queued' AND ${ON_KAGGLE}`).first();
   if (!left.n) return;
   const token = rand(24);
   await pushRunner(env, token);
@@ -279,6 +285,75 @@ async function ensureRunner(env) {
     env.DB.prepare('INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2').bind('runner_stage', 'gpu'),
     env.DB.prepare('INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2').bind('push_streak', String(streak + 1)),
   ]);
+}
+
+async function advance(env, id) {
+  const now = Date.now();
+  const row = await env.DB.prepare(`UPDATE dreams SET status = 'running', stage_at = ?1 WHERE id = ?2 AND (status = 'queued' OR (status = 'running' AND stage_at < ?3)) AND ${ON_SPACE} RETURNING *`).bind(now, id, now - LOCK_MS).first();
+  if (!row) return 4;
+  const scenes = JSON.parse(row.scenes || '[]');
+  const info = row.media ? JSON.parse(row.media) : { engine: 'space', done: 0 };
+  const i = info.done || 0;
+  const label = (k) => `scene:${Math.min(k, scenes.length)}/${scenes.length}`;
+  if (info.until > now) {
+    await env.DB.prepare("UPDATE dreams SET status = 'queued' WHERE id = ?").bind(id).run();
+    return Math.min(600, Math.ceil((info.until - now) / 1000));
+  }
+  delete info.until;
+  delete info.exact;
+  await env.DB.prepare('UPDATE dreams SET stage = ? WHERE id = ?').bind(label(i + 1), id).run();
+  try {
+    const film = await renderScene(env, scenes[i].prompt, scenes[i].seconds);
+    if (film.byteLength > MAX_VIDEO) throw Object.assign(new Error('scene too big'), { code: 'space' });
+    await env.MEDIA.put(`video/${id}/${i}`, film);
+    if (Date.now() - (Number(await metaGet(env, 'space_day')) || 0) > 86400000) await metaSet(env, 'space_day', now);
+    info.done = i + 1;
+    info.bytes = (info.bytes || 0) + film.byteLength;
+    if (info.done < scenes.length) {
+      await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = ?, stage_at = ?, attempts = 0, media = ? WHERE id = ?").bind(label(i + 2), Date.now(), JSON.stringify(info), id).run();
+      return 0;
+    }
+    const done = { engine: 'space', n: scenes.length, seconds: scenes.reduce((a, x) => a + sceneSeconds(x.seconds), 0), width: SCENE_SIZE[0], height: SCENE_SIZE[1], bytes: info.bytes, took: Math.round((Date.now() - row.created) / 1000) };
+    await env.DB.prepare("UPDATE dreams SET status = 'ready', stage = 'ready', stage_at = ?, error = NULL, media = ? WHERE id = ?").bind(Date.now(), JSON.stringify(done), id).run();
+    return 0;
+  } catch (e) {
+    console.log('advance', id, e.message);
+    if (e.code === 'quota') {
+      if (hasKaggle(env)) {
+        await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ?, attempts = 0, media = ? WHERE id = ?").bind(Date.now(), JSON.stringify({ engine: 'kaggle' }), id).run();
+        await ensureRunner(env).catch((x) => console.log('ensureRunner', x.message));
+        return 8;
+      }
+      const reset = e.retryIn ? Date.now() + e.retryIn * 1000 : (Number(await metaGet(env, 'space_day')) || 0) + 86700000;
+      info.exact = reset > Date.now();
+      info.until = info.exact ? reset : Date.now() + 1800000;
+      await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'limit', stage_at = ?, media = ? WHERE id = ?").bind(Date.now(), JSON.stringify(info), id).run();
+      return 600;
+    }
+    if (row.attempts >= 2) {
+      await env.DB.prepare("UPDATE dreams SET status = 'failed', error = 'Generowanie się nie udało.', stage_at = ? WHERE id = ?").bind(Date.now(), id).run();
+      return 0;
+    }
+    await env.DB.prepare("UPDATE dreams SET status = 'queued', stage_at = ?, attempts = attempts + 1 WHERE id = ?").bind(Date.now(), id).run();
+    return 6;
+  }
+}
+
+async function advanceQueue(env) {
+  if (!hasSpace(env)) return;
+  const until = Date.now() + 240000;
+  while (Date.now() < until) {
+    const next = await env.DB.prepare(`SELECT id FROM dreams WHERE status = 'queued' AND ${ON_SPACE} ORDER BY created LIMIT 1`).first();
+    if (!next) return;
+    if ((await advance(env, next.id)) > 10) return;
+  }
+}
+
+async function advanceDream(req, env, ctx, id) {
+  const wait = hasSpace(env) ? await advance(env, id) : 8;
+  const row = await env.DB.prepare('SELECT * FROM dreams WHERE id = ?').bind(id).first();
+  if (!row) return fail(req, 'Nie ma takiego snu.', 404);
+  return json(req, { dream: publicDream(row, false), wait });
 }
 
 async function createDream(req, env, ctx) {
@@ -296,7 +371,8 @@ async function createDream(req, env, ctx) {
   }
   const id = rand(8);
   const now = Date.now();
-  await env.DB.prepare("INSERT INTO dreams (id, created, text, title, scenes, status, stage, stage_at) VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?)").bind(id, now, text, plan.title, JSON.stringify(plan.scenes), now).run();
+  const engine = hasSpace(env) ? null : JSON.stringify({ engine: 'kaggle' });
+  await env.DB.prepare("INSERT INTO dreams (id, created, text, title, scenes, status, stage, stage_at, media) VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)").bind(id, now, text, plan.title, JSON.stringify(plan.scenes), now, engine).run();
   ctx.waitUntil(ensureRunner(env).catch((e) => console.log('ensureRunner', e.message)));
   const row = await env.DB.prepare('SELECT * FROM dreams WHERE id = ?').bind(id).first();
   return json(req, { dream: publicDream(row, true) });
@@ -319,23 +395,37 @@ async function getDream(req, env, ctx, id) {
 }
 
 async function deleteDream(req, env, id) {
-  await Promise.all([env.MEDIA.delete(`video/${id}`), env.MEDIA.delete(`poster/${id}`)]);
+  const keys = [`poster/${id}`];
+  for (let i = 0; i < MAX_SCENES; i++) keys.push(`video/${id}/${i}`);
+  await Promise.all(keys.map((k) => env.MEDIA.delete(k)));
   await env.DB.prepare('DELETE FROM dreams WHERE id = ?').bind(id).run();
   return json(req, { ok: true });
 }
 
 async function retryDream(req, env, ctx, id) {
   const now = Date.now();
-  await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ?, attempts = 0, error = NULL WHERE id = ? AND status = 'failed'").bind(now, id).run();
+  const engine = hasSpace(env) ? null : JSON.stringify({ engine: 'kaggle' });
+  await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ?, attempts = 0, error = NULL, media = ? WHERE id = ? AND status = 'failed'").bind(now, engine, id).run();
   await metaSet(env, 'push_streak', 0);
   ctx.waitUntil(ensureRunner(env).catch((e) => console.log('ensureRunner', e.message)));
   return getDream(req, env, ctx, id);
 }
 
-async function media(req, env, id, kind) {
-  const obj = await env.MEDIA.get(`${kind}/${id}`, { type: 'stream' });
+async function media(req, env, key) {
+  const obj = await env.MEDIA.get(key, { type: 'stream' });
   if (!obj) return fail(req, 'Brak pliku.', 404);
-  return new Response(obj, { headers: { 'content-type': kind === 'video' ? 'video/mp4' : 'image/jpeg', 'cache-control': 'private, max-age=31536000, immutable', ...cors(req) } });
+  return new Response(obj, { headers: { 'content-type': key.startsWith('video/') ? 'video/mp4' : 'image/jpeg', 'cache-control': 'private, max-age=31536000, immutable', ...cors(req) } });
+}
+
+async function savePoster(req, env, id) {
+  const buf = await req.arrayBuffer();
+  if (buf.byteLength < 200 || buf.byteLength > MAX_POSTER) return fail(req, 'Zły rozmiar klatki.', 413);
+  const row = await env.DB.prepare("SELECT media FROM dreams WHERE id = ? AND status = 'ready'").bind(id).first();
+  if (!row) return fail(req, 'Nie ma takiego snu.', 404);
+  await env.MEDIA.put(`poster/${id}`, buf);
+  const info = { ...JSON.parse(row.media || '{}'), poster: true };
+  await env.DB.prepare('UPDATE dreams SET media = ? WHERE id = ?').bind(JSON.stringify(info), id).run();
+  return json(req, { ok: true });
 }
 
 async function runnerNext(req, env) {
@@ -347,7 +437,7 @@ async function runnerNext(req, env) {
     env.DB.prepare('INSERT INTO meta (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2').bind('push_streak', '0'),
   ]);
   if (p.peek) return json(req, { job: null });
-  const row = await env.DB.prepare("UPDATE dreams SET status = 'running', stage = 'start', stage_at = ?1, attempts = attempts + 1 WHERE id = (SELECT id FROM dreams WHERE status = 'queued' ORDER BY created LIMIT 1) RETURNING id, scenes").bind(now).first();
+  const row = await env.DB.prepare(`UPDATE dreams SET status = 'running', stage = 'start', stage_at = ?1, attempts = attempts + 1 WHERE id = (SELECT id FROM dreams WHERE status = 'queued' AND ${ON_KAGGLE} ORDER BY created LIMIT 1) RETURNING id, scenes`).bind(now).first();
   if (!row) return json(req, { job: null });
   return json(req, { job: { id: row.id, scenes: JSON.parse(row.scenes || '[]') } });
 }
@@ -362,12 +452,12 @@ async function runnerProgress(req, env) {
   return json(req, { ok: true });
 }
 
-async function runnerMedia(req, env, id, kind) {
+async function runnerMedia(req, env, id, key) {
   const len = Number(req.headers.get('content-length') || 0);
   if (!len || len > MAX_VIDEO) return fail(req, 'bad size', 413);
   const row = await env.DB.prepare("SELECT id FROM dreams WHERE id = ? AND status = 'running'").bind(id).first();
   if (!row) return fail(req, 'no such running dream', 404);
-  await env.MEDIA.put(`${kind}/${id}`, await req.arrayBuffer());
+  await env.MEDIA.put(key, await req.arrayBuffer());
   await metaSet(env, 'runner_seen', Date.now());
   return json(req, { ok: true });
 }
@@ -379,7 +469,7 @@ async function runnerDone(req, env) {
   if (p.error) {
     await env.DB.prepare("UPDATE dreams SET status = 'failed', error = ?, stage_at = ? WHERE id = ?").bind(String(p.error).slice(0, 300), now, id).run();
   } else {
-    const info = { seconds: Number(p.seconds) || 0, width: Number(p.width) || 0, height: Number(p.height) || 0, bytes: Number(p.bytes) || 0, took: Number(p.took) || 0 };
+    const info = { engine: 'kaggle', n: Math.min(MAX_SCENES, Math.max(1, Number(p.scenes) || 1)), poster: Boolean(p.poster), seconds: Number(p.seconds) || 0, width: Number(p.width) || 0, height: Number(p.height) || 0, bytes: Number(p.bytes) || 0, took: Number(p.took) || 0 };
     await env.DB.prepare("UPDATE dreams SET status = 'ready', stage = 'ready', stage_at = ?, error = NULL, media = ? WHERE id = ?").bind(now, JSON.stringify(info), id).run();
   }
   await metaSet(env, 'runner_seen', now);
@@ -410,8 +500,8 @@ async function route(req, env, ctx) {
     if (path === '/api/runner/progress' && m === 'POST') return runnerProgress(req, env);
     if (path === '/api/runner/done' && m === 'POST') return runnerDone(req, env);
     if (path === '/api/runner/bye' && m === 'POST') return runnerBye(req, env);
-    const rm = path.match(/^\/api\/runner\/media\/([a-f0-9]{16})\/(video|poster)$/);
-    if (rm && m === 'PUT') return runnerMedia(req, env, rm[1], rm[2]);
+    const rm = path.match(/^\/api\/runner\/media\/([a-f0-9]{16})\/(?:video\/([0-5])|poster)$/);
+    if (rm && m === 'PUT') return runnerMedia(req, env, rm[1], rm[2] ? `video/${rm[1]}/${rm[2]}` : `poster/${rm[1]}`);
     return fail(req, 'not found', 404);
   }
 
@@ -420,12 +510,14 @@ async function route(req, env, ctx) {
   if (path === '/api/dreams' && m === 'POST') return createDream(req, env, ctx);
   if (path === '/api/dreams' && m === 'GET') return listDreams(req, env, ctx);
   if (path === '/api/quota' && m === 'GET') return json(req, { gpu: hasKaggle(env) ? await gpuQuota(env) : null });
-  const dm = path.match(/^\/api\/dreams\/([a-f0-9]{16})(\/retry)?$/);
+  const dm = path.match(/^\/api\/dreams\/([a-f0-9]{16})(\/retry|\/advance)?$/);
   if (dm && m === 'GET' && !dm[2]) return getDream(req, env, ctx, dm[1]);
   if (dm && m === 'DELETE' && !dm[2]) return deleteDream(req, env, dm[1]);
-  if (dm && m === 'POST' && dm[2]) return retryDream(req, env, ctx, dm[1]);
-  const mm = path.match(/^\/api\/media\/([a-f0-9]{16})\/(video|poster)$/);
-  if (mm && m === 'GET') return media(req, env, mm[1], mm[2]);
+  if (dm && m === 'POST' && dm[2] === '/retry') return retryDream(req, env, ctx, dm[1]);
+  if (dm && m === 'POST' && dm[2] === '/advance') return advanceDream(req, env, ctx, dm[1]);
+  const mm = path.match(/^\/api\/media\/([a-f0-9]{16})\/(?:video\/([0-5])|poster)$/);
+  if (mm && m === 'GET') return media(req, env, mm[2] ? `video/${mm[1]}/${mm[2]}` : `poster/${mm[1]}`);
+  if (mm && m === 'PUT' && !mm[2]) return savePoster(req, env, mm[1]);
   return fail(req, 'not found', 404);
 }
 
@@ -441,5 +533,6 @@ export default {
   async scheduled(event, env, ctx) {
     await init(env);
     ctx.waitUntil(ensureRunner(env).catch((e) => console.log('ensureRunner', e.message)));
+    ctx.waitUntil(advanceQueue(env).catch((e) => console.log('advanceQueue', e.message)));
   },
 };

@@ -1,15 +1,16 @@
-// Dream: page logic. Password gate, telling a dream by voice or text, waiting for the film, player and journal.
+// Dream: page logic. Password gate, telling a dream by voice or text, driving the render scene by scene, player and journal.
 
 import { Device, LOOKS, MATERIALS } from './device.js';
+import { Player } from './player.js';
 import { Recorder } from './recorder.js';
 import { exportFilm, saveFrame, canExport } from './export.js';
 import { API } from './config.js';
 
 const $ = (id) => document.getElementById(id);
 const el = {
-  stage: $('stage'), canvas: $('device'), slabHit: $('slabHit'), film: $('film'),
+  stage: $('stage'), canvas: $('device'), slabHit: $('slabHit'), filmA: $('filmA'), filmB: $('filmB'),
   gate: $('gate'), gateTitle: $('gateTitle'), gateHint: $('gateHint'), gateForm: $('gateForm'), gatePass: $('gatePass'), gateGo: $('gateGo'), gateErr: $('gateErr'),
-  compose: $('compose'), text: $('text'), mic: $('mic'), micLabel: $('micLabel'), go: $('go'), composeNote: $('composeNote'), composeErr: $('composeErr'),
+  compose: $('compose'), text: $('text'), mic: $('mic'), micLabel: $('micLabel'), go: $('go'), composeErr: $('composeErr'),
   dream: $('dream'), dreamDate: $('dreamDate'), dreamTitle: $('dreamTitle'), dreamStatus: $('dreamStatus'),
   playBtn: $('playBtn'), soundBtn: $('soundBtn'), saveBtn: $('saveBtn'), frameBtn: $('frameBtn'), textBtn: $('textBtn'), retryBtn: $('retryBtn'), delBtn: $('delBtn'),
   told: $('told'), toldText: $('toldText'), toldScenes: $('toldScenes'),
@@ -20,8 +21,8 @@ const el = {
 
 const store = {
   get: (k, d) => { try { return localStorage.getItem(`dream.${k}`) ?? d; } catch (e) { return d; } },
-  set: (k, v) => { try { localStorage.setItem(`dream.${k}`, v); } catch (e) { /* private mode */ } },
-  del: (k) => { try { localStorage.removeItem(`dream.${k}`); } catch (e) { /* private mode */ } },
+  set: (k, v) => { try { localStorage.setItem(`dream.${k}`, v); } catch (e) { return; } },
+  del: (k) => { try { localStorage.removeItem(`dream.${k}`); } catch (e) { return; } },
 };
 
 const state = {
@@ -40,17 +41,26 @@ const state = {
   claimMode: false,
   pollTimer: 0,
   exporting: false,
+  driving: false,
 };
 
 const device = new Device(el.canvas);
+const player = new Player(device, el.filmA, el.filmB);
+const recorder = new Recorder();
+const fmtDate = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+const fmtDay = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'long' });
+const fmtTime = new Intl.DateTimeFormat('pl-PL', { hour: '2-digit', minute: '2-digit' });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const isPending = (d) => d.status === 'queued' || d.status === 'running';
+const onKaggle = (d) => Boolean(d.media && d.media.engine === 'kaggle');
+const find = (id) => state.dreams.find((d) => d.id === id);
+
 function applyLook() {
   device.setLook(LOOKS[state.look], MATERIALS[state.material]);
   document.documentElement.dataset.material = state.material;
 }
 applyLook();
-const recorder = new Recorder();
-const fmtDate = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
-const fmtDay = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'long' });
+player.muted = !state.sound;
 
 async function api(path, opts = {}) {
   let res;
@@ -143,49 +153,74 @@ async function enter() {
   el.lockBtn.hidden = false;
   el.journal.hidden = false;
   await refresh();
-  const pending = state.dreams.find((d) => isPending(d));
+  const pending = state.dreams.find(isPending);
   if (pending) openDream(pending.id, false);
   else openCompose(false);
 }
 
-const isPending = (d) => d.status === 'queued' || d.status === 'running';
+function sync(dreams, runner) {
+  const before = state.current ? find(state.current) : null;
+  state.dreams = dreams;
+  if (runner !== undefined) state.runner = runner;
+  renderJournal();
+  const now = state.current ? find(state.current) : null;
+  if (now && before && before.status !== now.status && !(isPending(before) && isPending(now))) openDream(now.id, state.touched && now.status === 'ready');
+  else if (now && isPending(now)) renderStatus(now);
+}
 
 async function refresh() {
   clearTimeout(state.pollTimer);
   try {
     const r = await api('/api/dreams');
-    const before = state.current ? state.dreams.find((d) => d.id === state.current) : null;
-    state.dreams = r.dreams;
-    state.runner = r.runner;
-    renderJournal();
-    const now = state.current ? state.dreams.find((d) => d.id === state.current) : null;
-    if (now && before && (before.status !== now.status || before.stage !== now.stage)) {
-      if (before.status !== now.status) openDream(now.id, state.touched && now.status === 'ready');
-      else renderStatus(now);
-    } else if (now && isPending(now)) {
-      renderStatus(now);
-    }
+    sync(r.dreams, r.runner);
   } catch (e) {
     if (!state.token) return;
   }
-  if (state.token && state.dreams.some(isPending)) state.pollTimer = setTimeout(refresh, 8000);
+  if (!state.token) return;
+  const pending = state.dreams.filter(isPending);
+  if (pending.length) {
+    state.pollTimer = setTimeout(refresh, pending.every((d) => d.stage === 'limit') ? 60000 : 8000);
+    drive();
+  }
+}
+
+async function drive() {
+  if (state.driving) return;
+  state.driving = true;
+  try {
+    while (state.token) {
+      const next = [...state.dreams].reverse().find((d) => isPending(d) && !onKaggle(d));
+      if (!next) break;
+      const r = await api(`/api/dreams/${next.id}/advance`, { method: 'POST' });
+      sync(state.dreams.map((d) => (d.id === r.dream.id ? r.dream : d)));
+      if (r.wait) await sleep(r.wait * 1000);
+    }
+  } catch (e) {
+    await sleep(5000);
+  }
+  state.driving = false;
 }
 
 function stageText(d) {
-  const r = state.runner || {};
+  const s = d.stage || '';
+  const m = s.match(/^scene:(\d+)\/(\d+)$/);
+  if (m) return Number(m[2]) > 1 ? `Śni się scena ${m[1]} z ${m[2]}` : 'Sen się wywołuje';
+  if (s === 'limit') {
+    const until = d.media && d.media.exact && d.media.until;
+    if (!until) return 'Darmowa karta graficzna ma na dziś dość. Dokończę, gdy limit wróci';
+    const when = new Date(until);
+    return `Darmowa karta graficzna ma na dziś dość. Dokończę ${when.getDate() === new Date().getDate() ? 'o' : 'jutro o'} ${fmtTime.format(when)}`;
+  }
+  if (!onKaggle(d)) return 'Zaczynam';
   if (d.status === 'running') {
-    const s = d.stage || '';
-    const m = s.match(/^scene:(\d+)\/(\d+)$/);
-    if (m) return Number(m[2]) > 1 ? `Śni się scena ${m[1]} z ${m[2]}` : 'Sen się wywołuje';
     if (s === 'encode') return 'Czytam twój sen';
-    if (s === 'mix') return 'Składam film';
     if (s === 'upload') return 'Zapisuję film';
     return 'Zaczynam';
   }
+  const r = state.runner || {};
   if (r.alive) {
     if (r.stage === 'pip') return 'Maszyna się uruchamia';
     if (r.stage === 'weights' || r.stage === 'model') return 'Wczytuję model';
-    if (r.waiting > 1) return `W kolejce, przed tobą ${r.waiting - 1}`;
     return 'Zaraz zaczynam';
   }
   return 'Czekam na wolną kartę graficzną';
@@ -195,7 +230,7 @@ function renderStatus(d) {
   if (isPending(d)) {
     const min = Math.floor((Date.now() - d.created) / 60000);
     const waited = min >= 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${min} min`;
-    el.dreamStatus.textContent = `${stageText(d)}${min >= 1 ? ` · ${waited}` : ''}`;
+    el.dreamStatus.textContent = `${stageText(d)}${min >= 1 && d.stage !== 'limit' ? ` · ${waited}` : ''}`;
   } else if (d.status === 'failed') {
     el.dreamStatus.textContent = d.error || 'Ten sen się nie wywołał.';
   } else {
@@ -231,7 +266,7 @@ function renderJournal() {
     b.querySelector('.dream-meta').textContent = metaText(d);
     const thumb = b.querySelector('.thumb');
     thumb.className = `thumb${isPending(d) ? ' wait' : d.status === 'failed' ? ' off' : ''}`;
-    if (d.status === 'ready' && !thumb.dataset.done) {
+    if (d.status === 'ready' && d.media && d.media.poster && !thumb.dataset.done) {
       thumb.dataset.done = '1';
       poster(d.id).then((url) => { thumb.firstChild.style.backgroundImage = `url(${url})`; }).catch(() => { delete thumb.dataset.done; });
     }
@@ -243,9 +278,38 @@ function poster(id) {
   if (!state.posters.has(id)) state.posters.set(id, blobUrl(`/api/media/${id}/poster`));
   return state.posters.get(id);
 }
-function film(id) {
-  if (!state.films.has(id)) state.films.set(id, blobUrl(`/api/media/${id}/video`));
-  return state.films.get(id);
+
+function scenes(d) {
+  if (!state.films.has(d.id)) {
+    const n = (d.media && d.media.n) || 1;
+    const all = Promise.all(Array.from({ length: n }, (_, i) => blobUrl(`/api/media/${d.id}/video/${i}`)));
+    all.catch(() => state.films.delete(d.id));
+    state.films.set(d.id, all);
+  }
+  return state.films.get(d.id);
+}
+
+async function makePoster(d, url) {
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  v.src = url;
+  await new Promise((resolve, reject) => { v.onloadeddata = resolve; v.onerror = reject; });
+  v.currentTime = Math.min(v.duration * 0.4, Math.max(0, v.duration - 0.2));
+  await new Promise((resolve) => { v.onseeked = resolve; });
+  const c = document.createElement('canvas');
+  c.width = 640;
+  c.height = Math.round((640 * v.videoHeight) / v.videoWidth);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.86));
+  v.removeAttribute('src');
+  v.load();
+  if (!blob) return;
+  await api(`/api/media/${d.id}/poster`, { method: 'PUT', headers: { 'content-type': 'image/jpeg' }, body: blob });
+  d.media.poster = true;
+  state.posters.set(d.id, Promise.resolve(URL.createObjectURL(blob)));
+  renderJournal();
 }
 
 function openCompose(focus) {
@@ -260,7 +324,7 @@ function openCompose(focus) {
 
 function stopFilm() {
   state.playing = false;
-  el.film.pause();
+  player.stop();
   setPlayLabel();
 }
 
@@ -270,7 +334,7 @@ function setPlayLabel() {
 }
 
 async function openDream(id, autoplay) {
-  const d = state.dreams.find((x) => x.id === id);
+  const d = find(id);
   if (!d) { openCompose(false); return; }
   stopFilm();
   state.current = id;
@@ -294,45 +358,39 @@ async function openDream(id, autoplay) {
 
   if (isPending(d)) { device.show(2); return; }
   if (!ready) { device.show(0); return; }
+  device.show(2);
   try {
-    const img = new Image();
-    img.src = await poster(id);
-    await img.decode();
+    if (d.media.poster) {
+      const img = new Image();
+      img.src = await poster(id);
+      await img.decode();
+      if (state.current !== id) return;
+      device.show(3, img, [img.naturalWidth, img.naturalHeight]);
+    }
+    const urls = await scenes(d);
     if (state.current !== id) return;
-    device.show(3, img, [img.naturalWidth, img.naturalHeight]);
+    await player.load(id, urls, d.media.seconds);
+    if (state.current !== id) return;
+    if (!d.media.poster) {
+      player.showCur();
+      makePoster(d, urls[0]).catch(() => {});
+    }
     if (autoplay) await play();
-    else film(id).catch(() => {});
   } catch (e) {
-    el.dreamStatus.textContent = e.message;
+    if (state.current === id) el.dreamStatus.textContent = e.message;
   }
 }
 
 async function play() {
-  const id = state.current;
-  const d = state.dreams.find((x) => x.id === id);
+  const d = find(state.current);
   if (!d || d.status !== 'ready') return;
   try {
-    const url = await film(id);
-    if (state.current !== id) return;
-    if (el.film.dataset.id !== id) {
-      el.film.src = url;
-      el.film.dataset.id = id;
-      await new Promise((resolve, reject) => {
-        el.film.addEventListener('loadeddata', resolve, { once: true });
-        el.film.addEventListener('error', () => reject(new Error('Film nie chce się odtworzyć.')), { once: true });
-      });
-    }
-    el.film.muted = !state.sound;
-    try {
-      await el.film.play();
-    } catch (e) {
-      el.film.muted = true;
-      await el.film.play();
-    }
+    if (player.id !== d.id) await player.load(d.id, await scenes(d), d.media.seconds);
+    if (state.current !== d.id) return;
+    player.muted = !state.sound;
+    await player.play();
     state.playing = true;
-    device.show(3, el.film, [el.film.videoWidth, el.film.videoHeight]);
   } catch (e) {
-    state.films.delete(id);
     el.dreamStatus.textContent = e.message;
   }
   setPlayLabel();
@@ -342,8 +400,10 @@ function togglePlay() {
   state.touched = true;
   if (state.exporting) return;
   if (state.playing) {
-    stopFilm();
+    state.playing = false;
+    player.pause();
     device.hold();
+    setPlayLabel();
   } else {
     play();
   }
@@ -355,7 +415,7 @@ el.slabHit.addEventListener('click', togglePlay);
 el.soundBtn.addEventListener('click', () => {
   state.sound = !state.sound;
   store.set('sound', state.sound ? '1' : '0');
-  el.film.muted = !state.sound;
+  player.setMuted(!state.sound);
   syncSound();
 });
 function syncSound() {
@@ -389,7 +449,7 @@ function fileName(d) {
 }
 
 el.frameBtn.addEventListener('click', async () => {
-  const d = state.dreams.find((x) => x.id === state.current);
+  const d = find(state.current);
   if (!d || state.exporting) return;
   try {
     await saveFrame(device, fileName(d));
@@ -400,16 +460,19 @@ el.frameBtn.addEventListener('click', async () => {
 
 el.saveBtn.addEventListener('click', async () => {
   if (state.exporting) return;
-  const d = state.dreams.find((x) => x.id === state.current);
-  if (!d) return;
+  const d = find(state.current);
+  if (!d || d.status !== 'ready') return;
   state.touched = true;
   state.exporting = true;
   const label = el.saveBtn.querySelector('span');
   el.saveBtn.classList.add('busy');
   try {
-    if (el.film.dataset.id !== d.id || !state.playing) await play();
-    await exportFilm(device, el.film, fileName(d), (left) => { label.textContent = `Zapisuję ${Math.ceil(left)} s`; });
-    await el.film.play().catch(() => {});
+    if (player.id !== d.id) await player.load(d.id, await scenes(d), d.media.seconds);
+    state.playing = true;
+    setPlayLabel();
+    await exportFilm(device, player, fileName(d), (left) => { label.textContent = `Zapisuję ${Math.ceil(left)} s`; });
+    await player.load(d.id, await scenes(d), d.media.seconds);
+    await play();
   } catch (e) {
     el.dreamStatus.textContent = 'Nie udało się zapisać filmu.';
   }
@@ -429,7 +492,7 @@ el.retryBtn.addEventListener('click', async () => {
 });
 
 el.delBtn.addEventListener('click', () => {
-  const d = state.dreams.find((x) => x.id === state.current);
+  const d = find(state.current);
   if (!d) return;
   el.confirmText.textContent = `Usunąć sen „${d.title || 'Sen'}” na zawsze?`;
   el.confirm.hidden = false;
@@ -562,9 +625,9 @@ document.addEventListener('keydown', (e) => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    if (state.playing && !state.exporting) { el.film.pause(); device.hold(); }
+    if (state.playing && !state.exporting) { player.pause(); device.hold(); }
   } else {
-    if (state.playing) el.film.play().then(() => device.start()).catch(() => {});
+    if (state.playing && !state.exporting) player.play().catch(() => {});
     else if (device.mode === 1 || device.mode === 2) device.start();
     if (state.token && state.dreams.some(isPending)) refresh();
   }

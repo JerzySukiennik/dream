@@ -9,11 +9,17 @@ const SOURCE = `
 precision mediump float;
 varying vec2 v;
 uniform sampler2D tex;
+uniform sampler2D tex2;
+uniform float fade;
 uniform int mode;
 uniform float time;
 uniform float level;
 uniform vec2 crop;
 uniform vec2 texel;
+vec3 pick(sampler2D t, vec2 uv) {
+  return (texture2D(t, uv + texel * vec2(-0.5, -0.5)).rgb + texture2D(t, uv + texel * vec2(0.5, -0.5)).rgb
+        + texture2D(t, uv + texel * vec2(-0.5, 0.5)).rgb + texture2D(t, uv + texel * vec2(0.5, 0.5)).rgb) * 0.25;
+}
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
@@ -24,9 +30,9 @@ float fbm(vec2 p) { return noise(p) * 0.6 + noise(p * 2.1 + 7.3) * 0.28 + noise(
 void main() {
   if (mode == 3) {
     vec2 uv = (vec2(v.x, 1.0 - v.y) - 0.5) * crop + 0.5;
-    vec3 c = texture2D(tex, uv + texel * vec2(-0.5, -0.5)).rgb + texture2D(tex, uv + texel * vec2(0.5, -0.5)).rgb
-           + texture2D(tex, uv + texel * vec2(-0.5, 0.5)).rgb + texture2D(tex, uv + texel * vec2(0.5, 0.5)).rgb;
-    gl_FragColor = vec4(c * 0.25, 1.0);
+    vec3 c = pick(tex, uv);
+    if (fade > 0.0) c = mix(c, pick(tex2, uv), fade);
+    gl_FragColor = vec4(c, 1.0);
   } else if (mode == 1) {
     float t = time * 0.35;
     vec2 p = vec2(v.x * 3.2, v.y);
@@ -143,6 +149,8 @@ export class Device {
     this.look = LOOKS.mocny;
     this.material = MATERIALS.beton;
     this.source = null;
+    this.next = null;
+    this.fade = 0;
     this.sourceSize = [896, 288];
     this.running = false;
     this.raf = 0;
@@ -158,6 +166,8 @@ export class Device {
     this.pBlur = this.program(BLUR);
     this.pCompose = this.program(COMPOSE);
     this.srcTex = this.texture();
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+    this.srcTex2 = this.texture();
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     this.fbo = [this.target(), this.target()];
     this.fboSize = [0, 0];
@@ -247,9 +257,16 @@ export class Device {
 
   setLevel(x) { this.level += (x - this.level) * 0.35; }
 
+  setNext(source, fade) {
+    this.next = source || null;
+    this.fade = source ? Math.min(1, Math.max(0, fade)) : 0;
+  }
+
   show(mode, source, size) {
     this.mode = mode;
     this.source = source || null;
+    this.next = null;
+    this.fade = 0;
     if (size) this.sourceSize = size;
     this.targetPower = mode === 0 ? 0 : 1;
     if (mode === 0 && this.power < 0.01) this.stop();
@@ -299,19 +316,25 @@ export class Device {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
     let mode = this.mode;
+    let fade = 0;
+    const ready = (x) => (x.readyState === undefined ? x.complete && x.naturalWidth > 0 : x.readyState >= 2);
+    if (mode === 3 && this.next && this.fade > 0 && ready(this.next)) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.srcTex2);
+      try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.next); fade = this.fade; } catch (e) { fade = 0; }
+    }
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
-    if (mode === 3 && this.source) {
-      const ready = this.source.readyState === undefined ? this.source.complete && this.source.naturalWidth > 0 : this.source.readyState >= 2;
-      if (ready) {
-        try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.source); } catch (e) { mode = 2; }
-      }
+    if (mode === 3 && this.source && ready(this.source)) {
+      try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.source); } catch (e) { mode = 2; }
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo[0].fb);
     gl.viewport(0, 0, fw, fh);
     gl.useProgram(this.pSource.p);
     gl.uniform1i(this.pSource.u.tex, 0);
+    gl.uniform1i(this.pSource.u.tex2, 1);
+    gl.uniform1f(this.pSource.u.fade, fade);
     gl.uniform1i(this.pSource.u.mode, mode);
     gl.uniform1f(this.pSource.u.time, time);
     gl.uniform1f(this.pSource.u.level, this.level);

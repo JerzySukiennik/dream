@@ -10,6 +10,7 @@ KAGGLE_KERNEL = "dream-runner"
 KAGGLE_WEIGHTS = ""
 DAILY_DREAMS = "40"
 PUBLIC_API = "https://dream-api.kalakasanyt.workers.dev"
+SPACE_HOST = "https://lightricks-ltx-2-5.hf.space"
 
 [[rules]]
 type = "Text"

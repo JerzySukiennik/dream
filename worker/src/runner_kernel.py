@@ -1,10 +1,9 @@
-# Dream: GPU runner. Pulls queued dreams from the API, renders every scene with LTX-2.5 (picture and sound together), joins the scenes and uploads the film and its poster frame.
+# Dream: GPU runner. Pulls queued dreams from the API, renders every scene with LTX-2.5 (picture and sound together) and uploads each scene and a poster frame.
 import os, sys, subprocess, time, json, shutil, traceback, gc, threading, glob, io
 
 API = "__DREAM_API__"
 TOKEN = "__RUNNER_TOKEN__"
-WIDTH, HEIGHT, FPS = 896, 256, 24
-FADE = 12
+WIDTH, HEIGHT, FPS = 896, 352, 24
 IDLE_S = 100
 MAX_TOTAL_S = 3 * 3600
 BASE_REPO = "unsloth/LTX-2.5-FP8"
@@ -224,29 +223,6 @@ def render_scene(embed, seconds, seed):
     return frames, sound[..., :want]
 
 
-def join(scenes):
-    frames, sound = scenes[0]
-    for nxt_frames, nxt_sound in scenes[1:]:
-        k = min(FADE, frames.shape[0] // 3, nxt_frames.shape[0] // 3)
-        w = np.linspace(0.0, 1.0, k + 2, dtype=np.float32)[1:-1][:, None, None, None]
-        mix = frames[-k:] * (1 - w) + nxt_frames[:k] * w
-        frames = np.concatenate([frames[:-k], mix, nxt_frames[k:]], axis=0)
-        n = round(k / FPS * RATE)
-        t = torch.linspace(0.0, 1.0, n)
-        cross = sound[..., -n:] * torch.cos(t * 1.5708) + nxt_sound[..., :n] * torch.sin(t * 1.5708)
-        sound = torch.cat([sound[..., :-n], cross, nxt_sound[..., n:]], dim=-1)
-    a, b = 8, 14
-    frames[:a] *= np.linspace(0.0, 1.0, a, dtype=np.float32)[:, None, None, None]
-    frames[-b:] *= np.linspace(1.0, 0.0, b, dtype=np.float32)[:, None, None, None]
-    na, nb = round(a / FPS * RATE), round(b / FPS * RATE)
-    sound[..., :na] *= torch.linspace(0.0, 1.0, na)
-    sound[..., -nb:] *= torch.linspace(1.0, 0.0, nb)
-    peak = float(sound.abs().max())
-    if peak > 0.98:
-        sound = sound * (0.98 / peak)
-    return frames, sound
-
-
 def run_job(job):
     jid = job["id"]
     scenes = job["scenes"]
@@ -257,37 +233,35 @@ def run_job(job):
     set_stage("encode", jid)
     embeds = encode([s["prompt"] for s in scenes])
     seed = int.from_bytes(os.urandom(4), "little")
-    parts = []
+    total_frames = 0
+    total_bytes = 0
+    poster = False
     for i, (scene, embed) in enumerate(zip(scenes, embeds)):
         set_stage(f"scene:{i + 1}/{len(scenes)}", jid)
         t = time.time()
-        parts.append(render_scene(embed, max(2, min(8, int(scene.get("seconds", 5)))), seed + i))
+        frames, sound = render_scene(embed, max(2, min(8, int(scene.get("seconds", 5)))), seed + i)
+        raw = f"{work}/raw{i}.mp4"
+        encode_video(frames, fps=float(FPS), audio=sound, audio_sample_rate=RATE, output_path=raw)
+        final = f"{work}/scene{i}.mp4"
+        if sh(f'ffmpeg -y -loglevel error -i {raw} -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart {final}') != 0 or not os.path.exists(final):
+            final = raw
+        with open(final, "rb") as f:
+            data = f.read()
+        if not put(f"/api/runner/media/{jid}/video/{i}", data, "video/mp4"):
+            raise RuntimeError("upload failed")
+        if i == 0:
+            buf = io.BytesIO()
+            still = frames[min(frames.shape[0] - 1, int(frames.shape[0] * 0.4))]
+            Image.fromarray((np.clip(still, 0, 1) * 255).round().astype(np.uint8)).save(buf, "JPEG", quality=88)
+            poster = put(f"/api/runner/media/{jid}/poster", buf.getvalue(), "image/jpeg")
+        total_frames += frames.shape[0]
+        total_bytes += len(data)
         log("scene", i + 1, len(scenes), round(time.time() - t, 1), "s")
+        del frames, sound
         gc.collect()
         torch.cuda.empty_cache()
-    set_stage("mix", jid)
-    poster_frame = parts[0][0][min(parts[0][0].shape[0] - 1, int(parts[0][0].shape[0] * 0.4))].copy()
-    frames, sound = join(parts)
-    del parts
-    raw = f"{work}/raw.mp4"
-    encode_video(frames, fps=float(FPS), audio=sound, audio_sample_rate=RATE, output_path=raw)
-    final = f"{work}/film.mp4"
-    ok = sh(f'ffmpeg -y -loglevel error -i {raw} -c:v libx264 -preset slow -crf 21 -pix_fmt yuv420p -c:a aac -b:a 128k -movflags +faststart {final}') == 0
-    if not ok or not os.path.exists(final):
-        final = raw
-    if os.path.getsize(final) > 22 * 1024 * 1024:
-        small = f"{work}/small.mp4"
-        if sh(f'ffmpeg -y -loglevel error -i {final} -c:v libx264 -preset slow -crf 30 -pix_fmt yuv420p -c:a aac -b:a 96k -movflags +faststart {small}') == 0:
-            final = small
-    buf = io.BytesIO()
-    Image.fromarray((np.clip(poster_frame, 0, 1) * 255).round().astype(np.uint8)).save(buf, "JPEG", quality=88)
-    set_stage("upload", jid)
-    with open(final, "rb") as f:
-        data = f.read()
-    if not put(f"/api/runner/media/{jid}/poster", buf.getvalue(), "image/jpeg") or not put(f"/api/runner/media/{jid}/video", data, "video/mp4"):
-        raise RuntimeError("upload failed")
-    call("/api/runner/done", {"id": jid, "seconds": round(frames.shape[0] / FPS, 2), "width": WIDTH, "height": HEIGHT, "bytes": len(data), "took": round(time.time() - started)})
-    log("dream", jid, "done in", round(time.time() - started), "s,", round(len(data) / 1e6, 2), "MB")
+    call("/api/runner/done", {"id": jid, "scenes": len(scenes), "poster": poster, "seconds": round(total_frames / FPS, 2), "width": WIDTH, "height": HEIGHT, "bytes": total_bytes, "took": round(time.time() - started)})
+    log("dream", jid, "done in", round(time.time() - started), "s,", round(total_bytes / 1e6, 2), "MB")
 
 
 idle_since = time.time()
