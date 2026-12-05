@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Dream</title>
+<meta name="description" content="Opowiedz sen, a wróci jako rozmyty film.">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="noindex">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <span class="mark">dream</span>
+  <div class="top-actions">
+    <button class="icon" id="lookBtn" aria-label="Wygląd" aria-haspopup="true" aria-expanded="false">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M12 3.5a8.5 8.5 0 0 1 0 17" fill="currentColor" stroke="none" opacity=".9"/></svg>
+    </button>
+    <button class="icon" id="lockBtn" aria-label="Wyloguj" hidden>
+      <svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>
+    </button>
+  </div>
+  <div class="menu" id="lookMenu" hidden>
+    <p class="menu-label">Dyfuzor</p>
+    <div class="seg" id="lookSeg"></div>
+    <p class="menu-label">Obudowa</p>
+    <div class="seg" id="matSeg"></div>
+  </div>
+</header>
+
+<main>
+  <section class="stage" id="stage">
+    <div class="slab">
+      <canvas id="device" aria-label="Rejestrator snów"></canvas>
+      <button class="slab-hit" id="slabHit" aria-label="Odtwórz albo zatrzymaj"></button>
+    </div>
+  </section>
+
+  <section class="gate" id="gate" hidden>
+    <h1 class="display" id="gateTitle">Dziennik snów</h1>
+    <p class="quiet" id="gateHint"></p>
+    <form id="gateForm" autocomplete="on">
+      <input type="password" id="gatePass" placeholder="Hasło" autocomplete="current-password" minlength="6" required>
+      <button class="primary" type="submit" id="gateGo">Wejdź</button>
+    </form>
+    <p class="warn" id="gateErr" role="alert"></p>
+  </section>
+
+  <section class="panel" id="compose" hidden>
+    <h1 class="display reveal">Co ci się śniło?</h1>
+    <div class="composer">
+      <textarea id="text" rows="4" placeholder="Opowiedz albo napisz swój sen" maxlength="6000"></textarea>
+      <div class="composer-row">
+        <button class="mic" id="mic" aria-label="Nagraj sen" aria-pressed="false">
+          <svg viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"/></svg>
+          <span id="micLabel">Opowiedz</span>
+        </button>
+        <button class="primary" id="go" disabled>Wywołaj sen</button>
+      </div>
+      <p class="quiet" id="composeNote"></p>
+      <p class="warn" id="composeErr" role="alert"></p>
+    </div>
+  </section>
+
+  <section class="panel" id="dream" hidden>
+    <p class="quiet date" id="dreamDate"></p>
+    <h1 class="display" id="dreamTitle"></h1>
+    <p class="status" id="dreamStatus"></p>
+    <div class="actions" id="dreamActions">
+      <button class="chip" id="playBtn">
+        <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></svg><span>Odtwórz</span>
+      </button>
+      <button class="chip" id="soundBtn" aria-pressed="true">
+        <svg viewBox="0 0 24 24"><path d="M4.5 9.5h3l4.5-4v13l-4.5-4h-3z"/><path class="waves" d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11"/></svg><span>Dźwięk</span>
+      </button>
+      <button class="chip" id="saveBtn">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11M7.5 11 12 15.5 16.5 11M5 19.5h14"/></svg><span>Zapisz MP4</span>
+      </button>
+      <button class="chip" id="frameBtn">
+        <svg viewBox="0 0 24 24"><rect x="4" y="6.5" width="16" height="11" rx="3"/><circle cx="12" cy="12" r="2.4"/></svg><span>Zapisz klatkę</span>
+      </button>
+      <button class="chip" id="textBtn" aria-expanded="false">
+        <svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/></svg><span>Opis</span>
+      </button>
+      <button class="chip" id="retryBtn" hidden>
+        <svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 1 2.2 5.1M5 18.5v-4.2h4.2"/></svg><span>Spróbuj ponownie</span>
+      </button>
+      <button class="chip danger" id="delBtn">
+        <svg viewBox="0 0 24 24"><path d="M5 7.5h14M9.5 7.5V5h5v2.5M7 7.5l.8 11.5h8.4L17 7.5"/></svg><span>Usuń</span>
+      </button>
+    </div>
+    <div class="told" id="told" hidden>
+      <p id="toldText"></p>
+      <ol id="toldScenes"></ol>
+    </div>
+  </section>
+
+  <section class="journal" id="journal" hidden>
+    <div class="journal-head">
+      <h2>Dziennik</h2>
+      <button class="chip" id="newBtn">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>Nowy sen</span>
+      </button>
+    </div>
+    <ul class="dreams" id="dreams"></ul>
+    <p class="quiet" id="journalEmpty" hidden>Tu pojawią się twoje sny.</p>
+  </section>
+</main>
+
+<div class="confirm" id="confirm" hidden>
+  <div class="confirm-card" role="dialog" aria-modal="true">
+    <p id="confirmText"></p>
+    <div class="confirm-row">
+      <button class="chip" id="confirmNo">Zostaw</button>
+      <button class="chip danger" id="confirmYes">Usuń</button>
+    </div>
+  </div>
+</div>
+
+<video id="film" class="film" playsinline loop preload="auto" aria-hidden="true" tabindex="-1"></video>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,574 @@
+// Dream: page logic. Password gate, telling a dream by voice or text, waiting for the film, player and journal.
+
+import { Device, LOOKS, MATERIALS } from './device.js';
+import { Recorder } from './recorder.js';
+import { exportFilm, saveFrame, canExport } from './export.js';
+import { API } from './config.js';
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  stage: $('stage'), canvas: $('device'), slabHit: $('slabHit'), film: $('film'),
+  gate: $('gate'), gateTitle: $('gateTitle'), gateHint: $('gateHint'), gateForm: $('gateForm'), gatePass: $('gatePass'), gateGo: $('gateGo'), gateErr: $('gateErr'),
+  compose: $('compose'), text: $('text'), mic: $('mic'), micLabel: $('micLabel'), go: $('go'), composeNote: $('composeNote'), composeErr: $('composeErr'),
+  dream: $('dream'), dreamDate: $('dreamDate'), dreamTitle: $('dreamTitle'), dreamStatus: $('dreamStatus'),
+  playBtn: $('playBtn'), soundBtn: $('soundBtn'), saveBtn: $('saveBtn'), frameBtn: $('frameBtn'), textBtn: $('textBtn'), retryBtn: $('retryBtn'), delBtn: $('delBtn'),
+  told: $('told'), toldText: $('toldText'), toldScenes: $('toldScenes'),
+  journal: $('journal'), dreams: $('dreams'), journalEmpty: $('journalEmpty'), newBtn: $('newBtn'),
+  lookBtn: $('lookBtn'), lookMenu: $('lookMenu'), lookSeg: $('lookSeg'), matSeg: $('matSeg'), lockBtn: $('lockBtn'),
+  confirm: $('confirm'), confirmText: $('confirmText'), confirmNo: $('confirmNo'), confirmYes: $('confirmYes'),
+};
+
+const store = {
+  get: (k, d) => { try { return localStorage.getItem(`dream.${k}`) ?? d; } catch (e) { return d; } },
+  set: (k, v) => { try { localStorage.setItem(`dream.${k}`, v); } catch (e) { /* private mode */ } },
+  del: (k) => { try { localStorage.removeItem(`dream.${k}`); } catch (e) { /* private mode */ } },
+};
+
+const state = {
+  token: store.get('token', ''),
+  dreams: [],
+  runner: null,
+  current: null,
+  detail: {},
+  posters: new Map(),
+  films: new Map(),
+  sound: store.get('sound', '1') === '1',
+  look: LOOKS[store.get('look', 'mocny')] ? store.get('look', 'mocny') : 'mocny',
+  material: MATERIALS[store.get('material', 'beton')] ? store.get('material', 'beton') : 'beton',
+  playing: false,
+  touched: false,
+  claimMode: false,
+  pollTimer: 0,
+  exporting: false,
+};
+
+const device = new Device(el.canvas);
+function applyLook() {
+  device.setLook(LOOKS[state.look], MATERIALS[state.material]);
+  document.documentElement.dataset.material = state.material;
+}
+applyLook();
+const recorder = new Recorder();
+const fmtDate = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+const fmtDay = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'long' });
+
+async function api(path, opts = {}) {
+  let res;
+  try {
+    res = await fetch(API + path, { ...opts, headers: { ...(opts.headers || {}), ...(state.token ? { authorization: `Bearer ${state.token}` } : {}) } });
+  } catch (e) {
+    throw new Error('Brak połączenia z serwerem snów.');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && data.code === 'auth') { lock(); throw new Error('Zaloguj się ponownie.'); }
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Coś poszło nie tak.'), { code: data.code, status: res.status });
+  return data;
+}
+
+async function blobUrl(path) {
+  const res = await fetch(API + path, { headers: { authorization: `Bearer ${state.token}` } });
+  if (!res.ok) throw new Error('Nie udało się pobrać pliku.');
+  return URL.createObjectURL(await res.blob());
+}
+
+function show(section) {
+  for (const s of [el.gate, el.compose, el.dream]) {
+    const on = s === section;
+    if (on && s.hidden) {
+      s.hidden = false;
+      s.classList.remove('enter');
+      void s.offsetWidth;
+      s.classList.add('enter');
+    } else if (!on) {
+      s.hidden = true;
+    }
+  }
+}
+
+function lock() {
+  state.token = '';
+  store.del('token');
+  stopFilm();
+  clearTimeout(state.pollTimer);
+  el.journal.hidden = true;
+  el.lockBtn.hidden = true;
+  openGate(false);
+}
+
+function openGate(claim) {
+  state.claimMode = claim;
+  el.gateTitle.textContent = claim ? 'Ustaw hasło' : 'Dziennik snów';
+  el.gateHint.textContent = claim ? 'Ustawiasz je raz. Potem wpisujesz je na każdym swoim urządzeniu.' : 'Wpisz hasło, żeby wejść.';
+  el.gatePass.autocomplete = claim ? 'new-password' : 'current-password';
+  el.gateGo.textContent = claim ? 'Ustaw' : 'Wejdź';
+  el.gateErr.textContent = '';
+  device.show(0);
+  show(el.gate);
+}
+
+el.gateForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  el.gateGo.disabled = true;
+  el.gateErr.textContent = '';
+  try {
+    const r = await api(state.claimMode ? '/api/claim' : '/api/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: el.gatePass.value }) });
+    state.token = r.token;
+    store.set('token', r.token);
+    el.gatePass.value = '';
+    await enter();
+  } catch (err) {
+    if (err.code === 'claimed') openGate(false);
+    else if (err.code === 'unclaimed') openGate(true);
+    el.gateErr.textContent = err.message;
+  }
+  el.gateGo.disabled = false;
+});
+
+async function boot() {
+  el.stage.classList.add('rise');
+  buildMenu();
+  new ResizeObserver(() => device.resize()).observe(el.canvas);
+  try {
+    const s = await api('/api/state');
+    if (!s.claimed) openGate(true);
+    else if (!s.authed) openGate(false);
+    else await enter();
+  } catch (e) {
+    openGate(false);
+    el.gateErr.textContent = e.message;
+  }
+}
+
+async function enter() {
+  el.lockBtn.hidden = false;
+  el.journal.hidden = false;
+  await refresh();
+  const pending = state.dreams.find((d) => isPending(d));
+  if (pending) openDream(pending.id, false);
+  else openCompose(false);
+}
+
+const isPending = (d) => d.status === 'queued' || d.status === 'running';
+
+async function refresh() {
+  clearTimeout(state.pollTimer);
+  try {
+    const r = await api('/api/dreams');
+    const before = state.current ? state.dreams.find((d) => d.id === state.current) : null;
+    state.dreams = r.dreams;
+    state.runner = r.runner;
+    renderJournal();
+    const now = state.current ? state.dreams.find((d) => d.id === state.current) : null;
+    if (now && before && (before.status !== now.status || before.stage !== now.stage)) {
+      if (before.status !== now.status) openDream(now.id, state.touched && now.status === 'ready');
+      else renderStatus(now);
+    } else if (now && isPending(now)) {
+      renderStatus(now);
+    }
+  } catch (e) {
+    if (!state.token) return;
+  }
+  if (state.token && state.dreams.some(isPending)) state.pollTimer = setTimeout(refresh, 8000);
+}
+
+function stageText(d) {
+  const r = state.runner || {};
+  if (d.status === 'running') {
+    const s = d.stage || '';
+    const m = s.match(/^scene:(\d+)\/(\d+)$/);
+    if (m) return Number(m[2]) > 1 ? `Śni się scena ${m[1]} z ${m[2]}` : 'Sen się wywołuje';
+    if (s === 'encode') return 'Czytam twój sen';
+    if (s === 'mix') return 'Składam film';
+    if (s === 'upload') return 'Zapisuję film';
+    return 'Zaczynam';
+  }
+  if (r.alive) {
+    if (r.stage === 'pip') return 'Maszyna się uruchamia';
+    if (r.stage === 'weights' || r.stage === 'model') return 'Wczytuję model';
+    if (r.waiting > 1) return `W kolejce, przed tobą ${r.waiting - 1}`;
+    return 'Zaraz zaczynam';
+  }
+  return 'Czekam na wolną kartę graficzną';
+}
+
+function renderStatus(d) {
+  if (isPending(d)) {
+    const min = Math.floor((Date.now() - d.created) / 60000);
+    const waited = min >= 60 ? `${Math.floor(min / 60)} h ${min % 60} min` : `${min} min`;
+    el.dreamStatus.textContent = `${stageText(d)}${min >= 1 ? ` · ${waited}` : ''}`;
+  } else if (d.status === 'failed') {
+    el.dreamStatus.textContent = d.error || 'Ten sen się nie wywołał.';
+  } else {
+    el.dreamStatus.textContent = '';
+  }
+}
+
+function metaText(d) {
+  if (isPending(d)) return 'wywołuje się';
+  if (d.status === 'failed') return 'nie udał się';
+  const s = d.media && d.media.seconds ? ` · ${Math.round(d.media.seconds)} s` : '';
+  return `${fmtDay.format(new Date(d.created))}${s}`;
+}
+
+function renderJournal() {
+  el.journalEmpty.hidden = state.dreams.length > 0;
+  const keep = new Map([...el.dreams.children].map((li) => [li.dataset.id, li]));
+  el.dreams.textContent = '';
+  for (const d of state.dreams) {
+    let li = keep.get(d.id);
+    if (!li) {
+      li = document.createElement('li');
+      li.dataset.id = d.id;
+      const b = document.createElement('button');
+      b.className = 'dream-row';
+      b.innerHTML = '<span class="thumb"><i></i></span><span class="dream-name"></span><span class="dream-meta"></span>';
+      b.addEventListener('click', () => { state.touched = true; openDream(d.id, true); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+      li.appendChild(b);
+    }
+    const b = li.firstChild;
+    b.setAttribute('aria-current', String(d.id === state.current));
+    b.querySelector('.dream-name').textContent = d.title || 'Sen';
+    b.querySelector('.dream-meta').textContent = metaText(d);
+    const thumb = b.querySelector('.thumb');
+    thumb.className = `thumb${isPending(d) ? ' wait' : d.status === 'failed' ? ' off' : ''}`;
+    if (d.status === 'ready' && !thumb.dataset.done) {
+      thumb.dataset.done = '1';
+      poster(d.id).then((url) => { thumb.firstChild.style.backgroundImage = `url(${url})`; }).catch(() => { delete thumb.dataset.done; });
+    }
+    el.dreams.appendChild(li);
+  }
+}
+
+function poster(id) {
+  if (!state.posters.has(id)) state.posters.set(id, blobUrl(`/api/media/${id}/poster`));
+  return state.posters.get(id);
+}
+function film(id) {
+  if (!state.films.has(id)) state.films.set(id, blobUrl(`/api/media/${id}/video`));
+  return state.films.get(id);
+}
+
+function openCompose(focus) {
+  stopFilm();
+  state.current = null;
+  device.show(0);
+  show(el.compose);
+  renderJournal();
+  syncGo();
+  if (focus) el.text.focus();
+}
+
+function stopFilm() {
+  state.playing = false;
+  el.film.pause();
+  setPlayLabel();
+}
+
+function setPlayLabel() {
+  el.playBtn.querySelector('span').textContent = state.playing ? 'Zatrzymaj' : 'Odtwórz';
+  el.playBtn.querySelector('svg').innerHTML = state.playing ? '<path d="M8 5.5v13M16 5.5v13" stroke-width="2.4"/>' : '<path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/>';
+}
+
+async function openDream(id, autoplay) {
+  const d = state.dreams.find((x) => x.id === id);
+  if (!d) { openCompose(false); return; }
+  stopFilm();
+  state.current = id;
+  el.dreamDate.textContent = fmtDate.format(new Date(d.created));
+  el.dreamTitle.textContent = d.title || 'Sen';
+  el.told.hidden = true;
+  el.textBtn.setAttribute('aria-expanded', 'false');
+  const ready = d.status === 'ready';
+  el.playBtn.hidden = !ready;
+  el.soundBtn.hidden = !ready;
+  el.saveBtn.hidden = !ready || !canExport();
+  el.frameBtn.hidden = !ready;
+  el.retryBtn.hidden = d.status !== 'failed';
+  el.slabHit.disabled = !ready;
+  renderStatus(d);
+  show(el.dream);
+  el.dream.classList.remove('enter');
+  void el.dream.offsetWidth;
+  el.dream.classList.add('enter');
+  renderJournal();
+
+  if (isPending(d)) { device.show(2); return; }
+  if (!ready) { device.show(0); return; }
+  try {
+    const img = new Image();
+    img.src = await poster(id);
+    await img.decode();
+    if (state.current !== id) return;
+    device.show(3, img, [img.naturalWidth, img.naturalHeight]);
+    if (autoplay) await play();
+    else film(id).catch(() => {});
+  } catch (e) {
+    el.dreamStatus.textContent = e.message;
+  }
+}
+
+async function play() {
+  const id = state.current;
+  const d = state.dreams.find((x) => x.id === id);
+  if (!d || d.status !== 'ready') return;
+  try {
+    const url = await film(id);
+    if (state.current !== id) return;
+    if (el.film.dataset.id !== id) {
+      el.film.src = url;
+      el.film.dataset.id = id;
+      await new Promise((resolve, reject) => {
+        el.film.addEventListener('loadeddata', resolve, { once: true });
+        el.film.addEventListener('error', () => reject(new Error('Film nie chce się odtworzyć.')), { once: true });
+      });
+    }
+    el.film.muted = !state.sound;
+    try {
+      await el.film.play();
+    } catch (e) {
+      el.film.muted = true;
+      await el.film.play();
+    }
+    state.playing = true;
+    device.show(3, el.film, [el.film.videoWidth, el.film.videoHeight]);
+  } catch (e) {
+    state.films.delete(id);
+    el.dreamStatus.textContent = e.message;
+  }
+  setPlayLabel();
+}
+
+function togglePlay() {
+  state.touched = true;
+  if (state.exporting) return;
+  if (state.playing) {
+    stopFilm();
+    device.hold();
+  } else {
+    play();
+  }
+}
+
+el.playBtn.addEventListener('click', togglePlay);
+el.slabHit.addEventListener('click', togglePlay);
+
+el.soundBtn.addEventListener('click', () => {
+  state.sound = !state.sound;
+  store.set('sound', state.sound ? '1' : '0');
+  el.film.muted = !state.sound;
+  syncSound();
+});
+function syncSound() {
+  el.soundBtn.setAttribute('aria-pressed', String(state.sound));
+  el.soundBtn.querySelector('span').textContent = state.sound ? 'Dźwięk' : 'Bez dźwięku';
+}
+
+el.textBtn.addEventListener('click', async () => {
+  const open = el.told.hidden;
+  el.textBtn.setAttribute('aria-expanded', String(open));
+  if (!open) { el.told.hidden = true; return; }
+  const id = state.current;
+  try {
+    if (!state.detail[id]) state.detail[id] = (await api(`/api/dreams/${id}`)).dream;
+    if (state.current !== id) return;
+    el.toldText.textContent = state.detail[id].text;
+    el.toldScenes.textContent = '';
+    for (const s of state.detail[id].scenes) {
+      const li = document.createElement('li');
+      li.textContent = s.prompt;
+      el.toldScenes.appendChild(li);
+    }
+    el.told.hidden = false;
+  } catch (e) {
+    el.dreamStatus.textContent = e.message;
+  }
+});
+
+function fileName(d) {
+  return (d.title || 'sen').replace(/ł/g, 'l').replace(/Ł/g, 'L').normalize('NFKD').replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'sen';
+}
+
+el.frameBtn.addEventListener('click', async () => {
+  const d = state.dreams.find((x) => x.id === state.current);
+  if (!d || state.exporting) return;
+  try {
+    await saveFrame(device, fileName(d));
+  } catch (e) {
+    el.dreamStatus.textContent = 'Nie udało się zapisać klatki.';
+  }
+});
+
+el.saveBtn.addEventListener('click', async () => {
+  if (state.exporting) return;
+  const d = state.dreams.find((x) => x.id === state.current);
+  if (!d) return;
+  state.touched = true;
+  state.exporting = true;
+  const label = el.saveBtn.querySelector('span');
+  el.saveBtn.classList.add('busy');
+  try {
+    if (el.film.dataset.id !== d.id || !state.playing) await play();
+    await exportFilm(device, el.film, fileName(d), (left) => { label.textContent = `Zapisuję ${Math.ceil(left)} s`; });
+    await el.film.play().catch(() => {});
+  } catch (e) {
+    el.dreamStatus.textContent = 'Nie udało się zapisać filmu.';
+  }
+  label.textContent = 'Zapisz MP4';
+  el.saveBtn.classList.remove('busy');
+  state.exporting = false;
+});
+
+el.retryBtn.addEventListener('click', async () => {
+  try {
+    await api(`/api/dreams/${state.current}/retry`, { method: 'POST' });
+    await refresh();
+    openDream(state.current, false);
+  } catch (e) {
+    el.dreamStatus.textContent = e.message;
+  }
+});
+
+el.delBtn.addEventListener('click', () => {
+  const d = state.dreams.find((x) => x.id === state.current);
+  if (!d) return;
+  el.confirmText.textContent = `Usunąć sen „${d.title || 'Sen'}” na zawsze?`;
+  el.confirm.hidden = false;
+});
+el.confirmNo.addEventListener('click', () => { el.confirm.hidden = true; });
+el.confirm.addEventListener('click', (e) => { if (e.target === el.confirm) el.confirm.hidden = true; });
+el.confirmYes.addEventListener('click', async () => {
+  el.confirm.hidden = true;
+  const id = state.current;
+  try {
+    await api(`/api/dreams/${id}`, { method: 'DELETE' });
+    state.posters.delete(id);
+    state.films.delete(id);
+    openCompose(false);
+    await refresh();
+  } catch (e) {
+    el.dreamStatus.textContent = e.message;
+  }
+});
+
+el.newBtn.addEventListener('click', () => { openCompose(true); window.scrollTo({ top: 0, behavior: 'smooth' }); });
+el.lockBtn.addEventListener('click', lock);
+
+function syncGo() {
+  el.go.disabled = el.text.value.trim().length < 12 || el.go.dataset.busy === '1';
+}
+el.text.addEventListener('input', () => { el.composeErr.textContent = ''; syncGo(); });
+
+function clock(ms) {
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+async function stopRecording() {
+  el.mic.setAttribute('aria-pressed', 'false');
+  el.mic.setAttribute('aria-busy', 'true');
+  el.micLabel.textContent = 'Przepisuję';
+  device.show(0);
+  try {
+    const blob = await recorder.stop();
+    if (blob && blob.size > 800) {
+      const r = await api('/api/transcribe', { method: 'POST', headers: { 'content-type': blob.type || 'audio/webm' }, body: blob });
+      if (r.text) {
+        el.text.value = `${el.text.value.trim()} ${r.text}`.trim();
+        el.text.dispatchEvent(new Event('input'));
+      } else {
+        el.composeErr.textContent = 'Nic nie usłyszałem. Spróbuj jeszcze raz.';
+      }
+    }
+  } catch (e) {
+    el.composeErr.textContent = e.message;
+  }
+  el.mic.removeAttribute('aria-busy');
+  el.micLabel.textContent = 'Opowiedz';
+}
+
+el.mic.addEventListener('click', async () => {
+  state.touched = true;
+  el.composeErr.textContent = '';
+  if (recorder.active) { await stopRecording(); return; }
+  try {
+    await recorder.start((level, ms) => { device.setLevel(level); el.micLabel.textContent = `Słucham ${clock(ms)}`; }, stopRecording);
+    el.mic.setAttribute('aria-pressed', 'true');
+    el.micLabel.textContent = 'Słucham 0:00';
+    device.show(1);
+  } catch (e) {
+    el.composeErr.textContent = 'Nie mam dostępu do mikrofonu. Możesz też wpisać sen.';
+  }
+});
+
+el.go.addEventListener('click', async () => {
+  state.touched = true;
+  const text = el.text.value.trim();
+  if (text.length < 12) return;
+  el.go.dataset.busy = '1';
+  el.go.textContent = 'Rozpisuję sen';
+  el.composeErr.textContent = '';
+  syncGo();
+  device.show(2);
+  try {
+    const r = await api('/api/dreams', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) });
+    el.text.value = '';
+    state.dreams.unshift(r.dream);
+    state.detail[r.dream.id] = r.dream;
+    openDream(r.dream.id, false);
+    refresh();
+  } catch (e) {
+    el.composeErr.textContent = e.message;
+    device.show(0);
+  }
+  el.go.dataset.busy = '';
+  el.go.textContent = 'Wywołaj sen';
+  syncGo();
+});
+
+function buildMenu() {
+  const fill = (host, items, key) => {
+    host.textContent = '';
+    for (const [id, item] of Object.entries(items)) {
+      const b = document.createElement('button');
+      b.textContent = item.label;
+      b.setAttribute('aria-pressed', String(state[key] === id));
+      b.addEventListener('click', () => {
+        state[key] = id;
+        store.set(key, id);
+        applyLook();
+        buildMenu();
+      });
+      host.appendChild(b);
+    }
+  };
+  fill(el.lookSeg, LOOKS, 'look');
+  fill(el.matSeg, MATERIALS, 'material');
+}
+el.lookBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const open = el.lookMenu.hidden;
+  el.lookMenu.hidden = !open;
+  el.lookBtn.setAttribute('aria-expanded', String(open));
+});
+document.addEventListener('click', (e) => {
+  if (!el.lookMenu.hidden && !el.lookMenu.contains(e.target)) {
+    el.lookMenu.hidden = true;
+    el.lookBtn.setAttribute('aria-expanded', 'false');
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { el.confirm.hidden = true; el.lookMenu.hidden = true; }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (state.playing && !state.exporting) { el.film.pause(); device.hold(); }
+  } else {
+    if (state.playing) el.film.play().then(() => device.start()).catch(() => {});
+    else if (device.mode === 1 || device.mode === 2) device.start();
+    if (state.token && state.dreams.some(isPending)) refresh();
+  }
+});
+
+syncSound();
+boot();

@@ -1,0 +1,29 @@
+name = "dream-api"
+main = "src/index.mjs"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[vars]
+KAGGLE_USER = "jerzysukiennik"
+KAGGLE_KERNEL = "dream-runner"
+KAGGLE_WEIGHTS = ""
+DAILY_DREAMS = "40"
+PUBLIC_API = "https://dream-api.kalakasanyt.workers.dev"
+
+[[rules]]
+type = "Text"
+globs = ["**/*.py"]
+fallthrough = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dream"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[[kv_namespaces]]
+binding = "MEDIA"
+id = "00000000000000000000000000000000"
+
+[triggers]
+crons = ["*/5 * * * *"]
