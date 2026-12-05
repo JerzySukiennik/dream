@@ -1,4 +1,4 @@
-// Dream: WebGL renderer of the recorder slab. The film (or a procedural light while listening and developing) is blurred and shown through the grain of the material.
+// Dream: WebGL renderer of the recorder slab. The film (or a procedural light while listening and developing) is softened, given a haze and shown through the grain of the material.
 
 const VERT = `
 attribute vec2 a;
@@ -68,13 +68,17 @@ const COMPOSE = `
 precision highp float;
 varying vec2 v;
 uniform sampler2D light;
+uniform sampler2D haze;
 uniform vec2 size;
 uniform float aspect;
+uniform vec2 scr;
 uniform float power;
 uniform float sat;
 uniform float gain;
 uniform float grain;
 uniform float feather;
+uniform float halo;
+uniform float dim;
 uniform vec3 base;
 uniform float dark;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -103,20 +107,22 @@ void main() {
 
   float shade = 1.0 + (v.y - 0.5) * 0.10;
   float rim = smoothstep(0.0, -0.075, d);
-  float amb = mix(1.0, mix(0.42, 1.0, dark), power);
+  float amb = mix(1.0, mix(dim, 1.0, dark), power);
   vec3 mat = base * shade * mix(0.62, 1.0, rim) * amb;
 
-  vec2 scr = vec2(aspect * 0.5 - 0.2, 0.31);
   float wob = (noise(p * 5.0 + 11.0) - 0.5) * feather * 0.9;
-  float sd = box(p, scr, 0.12) + wob;
+  float sd = box(p, scr, 0.16) + wob;
   float mask = smoothstep(feather, -feather * 1.6, sd);
   vec2 uv = clamp(p / (scr * 2.0) + 0.5, 0.0, 1.0);
   vec3 c = texture2D(light, uv).rgb;
+  vec3 h = texture2D(haze, uv).rgb;
+  c = mix(c, max(c, h), halo);
+  c = mix(c, h, halo * 0.2);
   float l = dot(c, vec3(0.299, 0.587, 0.114));
   c = max(mix(vec3(l), c, sat), 0.0) * gain;
   c = c / (1.0 + c * 0.18);
 
-  vec3 glow = mat + c * (0.86 + 0.28 * mott);
+  vec3 glow = mat + c * (0.86 + 0.28 * mott * grain);
   glow /= max(1.0, max(glow.r, max(glow.g, glow.b)));
   vec3 through = mix(glow, c + mat * 0.35, dark);
   vec3 col = mix(mat, through, mask * power);
@@ -126,15 +132,21 @@ void main() {
 }`;
 
 export const LOOKS = {
-  mocny: { label: 'Mocny dyfuzor', width: 112, passes: [1.0, 2.2, 3.4], sat: 1.75, gain: 1.12, grain: 1.0, feather: 0.075 },
-  lekki: { label: 'Lekki dyfuzor', width: 224, passes: [1.0, 2.0], sat: 1.5, gain: 1.06, grain: 0.75, feather: 0.05 },
-  ostry: { label: 'Bez dyfuzora', width: 640, passes: [], sat: 1.15, gain: 1.0, grain: 0.3, feather: 0.022 },
+  ostry: { label: 'Czysty', width: 960, passes: [], halo: 0, sat: 1.12, gain: 1.0, grain: 0.25, feather: 0.02 },
+  sen: { label: 'Sen', width: 512, passes: [1.0], halo: 0.5, sat: 1.3, gain: 1.04, grain: 0.45, feather: 0.032 },
+  mgla: { label: 'Mgła', width: 384, passes: [1.0, 1.8], halo: 0.6, sat: 1.42, gain: 1.06, grain: 0.6, feather: 0.045 },
+  szklo: { label: 'Mleczne szkło', width: 224, passes: [1.0, 2.0], halo: 0.3, sat: 1.5, gain: 1.06, grain: 0.8, feather: 0.055 },
 };
+export const DEFAULT_LOOK = 'sen';
 export const MATERIALS = {
   beton: { label: 'Jasny beton', base: [0.63, 0.635, 0.63], dark: 0 },
   grafit: { label: 'Grafit', base: [0.085, 0.087, 0.092], dark: 1 },
 };
 export const SLAB_ASPECT = 2.7;
+const SCREEN = [SLAB_ASPECT * 0.5 - 0.14, 0.375];
+const HAZE_PASSES = [1.0, 2.0, 3.0];
+const IDLE_DIM = 0.42;
+const FILM_DIM = 0.24;
 
 export class Device {
   constructor(canvas) {
@@ -146,12 +158,13 @@ export class Device {
     this.power = 0;
     this.targetPower = 0;
     this.level = 0;
-    this.look = LOOKS.mocny;
+    this.dim = 0.42;
+    this.look = LOOKS[DEFAULT_LOOK];
     this.material = MATERIALS.beton;
     this.source = null;
     this.next = null;
     this.fade = 0;
-    this.sourceSize = [896, 288];
+    this.sourceSize = [1024, 512];
     this.running = false;
     this.raf = 0;
     this.last = 0;
@@ -170,7 +183,9 @@ export class Device {
     this.srcTex2 = this.texture();
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
     this.fbo = [this.target(), this.target()];
+    this.hazeFbo = [this.target(), this.target()];
     this.fboSize = [0, 0];
+    this.hazeSize = [0, 0];
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     this.tick = this.tick.bind(this);
     this.resize();
@@ -224,12 +239,15 @@ export class Device {
   sizeTargets() {
     const gl = this.gl;
     const w = this.look.width;
-    const h = Math.max(8, Math.round(w / 3.4));
+    const h = Math.max(8, Math.round((w * SCREEN[1]) / SCREEN[0]));
     if (this.fboSize[0] === w && this.fboSize[1] === h) return;
     this.fboSize = [w, h];
-    for (const t of this.fbo) {
-      gl.bindTexture(gl.TEXTURE_2D, t.tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this.hazeSize = [Math.max(16, Math.round(w / 4)), Math.max(6, Math.round(h / 4))];
+    for (const [targets, size] of [[this.fbo, this.fboSize], [this.hazeFbo, this.hazeSize]]) {
+      for (const t of targets) {
+        gl.bindTexture(gl.TEXTURE_2D, t.tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size[0], size[1], 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      }
     }
   }
 
@@ -300,10 +318,13 @@ export class Device {
     this.last = now;
     this.power += (this.targetPower - this.power) * 0.07;
     if (Math.abs(this.power - this.targetPower) < 0.004) this.power = this.targetPower;
+    const dim = this.mode === 3 ? FILM_DIM : IDLE_DIM;
+    this.dim += (dim - this.dim) * 0.07;
+    if (Math.abs(this.dim - dim) < 0.003) this.dim = dim;
     this.render();
     if (this.onFrame) this.onFrame();
     if (this.mode === 0 && this.power === 0) this.stop();
-    else if (this.mode === 3 && this.power === 1 && this.source && this.source.readyState === undefined) this.hold();
+    else if (this.mode === 3 && this.power === 1 && this.dim === FILM_DIM && this.source && this.source.readyState === undefined) this.hold();
   }
 
   render() {
@@ -311,6 +332,7 @@ export class Device {
     const time = (performance.now() - this.t0) / 1000;
     this.sizeTargets();
     const [fw, fh] = this.fboSize;
+    const [hw, hh] = this.hazeSize;
     gl.disable(gl.BLEND);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
@@ -323,6 +345,8 @@ export class Device {
       gl.bindTexture(gl.TEXTURE_2D, this.srcTex2);
       try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.next); fade = this.fade; } catch (e) { fade = 0; }
     }
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.srcTex2);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
     if (mode === 3 && this.source && ready(this.source)) {
@@ -348,7 +372,8 @@ export class Device {
     let read = 0;
     gl.useProgram(this.pBlur.p);
     gl.uniform1i(this.pBlur.u.tex, 0);
-    const passes = mode === 3 ? this.look.passes : [1.0, 2.2, 3.4].slice(0, Math.max(2, this.look.passes.length));
+    const film = mode === 3;
+    const passes = film ? this.look.passes : [1.0, 2.2, 3.4].map((s) => (s * fw) / 112);
     for (const s of passes) {
       for (const dir of [[s / fw, 0], [0, s / fh]]) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo[1 - read].fb);
@@ -359,21 +384,45 @@ export class Device {
       }
     }
 
+    const halo = film ? this.look.halo : 0;
+    let hazeTex = this.fbo[read].tex;
+    if (halo > 0) {
+      let hr = 0;
+      gl.viewport(0, 0, hw, hh);
+      for (const s of HAZE_PASSES) {
+        for (const dir of [[s / hw, 0], [0, s / hh]]) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.hazeFbo[hr].fb);
+          gl.bindTexture(gl.TEXTURE_2D, hazeTex);
+          gl.uniform2f(this.pBlur.u.dir, dir[0], dir[1]);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+          hazeTex = this.hazeFbo[hr].tex;
+          hr = 1 - hr;
+        }
+      }
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(this.pCompose.p);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, hazeTex);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.fbo[read].tex);
     const u = this.pCompose.u;
     gl.uniform1i(u.light, 0);
+    gl.uniform1i(u.haze, 1);
     gl.uniform2f(u.size, this.canvas.width, this.canvas.height);
     gl.uniform1f(u.aspect, SLAB_ASPECT);
+    gl.uniform2f(u.scr, SCREEN[0], SCREEN[1]);
     gl.uniform1f(u.power, this.power);
-    gl.uniform1f(u.sat, mode === 3 ? this.look.sat : 1.0);
-    gl.uniform1f(u.gain, mode === 3 ? this.look.gain : 1.0);
+    gl.uniform1f(u.sat, film ? this.look.sat : 1.0);
+    gl.uniform1f(u.gain, film ? this.look.gain : 1.0);
     gl.uniform1f(u.grain, this.look.grain);
-    gl.uniform1f(u.feather, this.look.feather);
+    gl.uniform1f(u.feather, film ? this.look.feather : Math.max(0.06, this.look.feather));
+    gl.uniform1f(u.halo, halo);
+    gl.uniform1f(u.dim, this.dim);
     gl.uniform3f(u.base, this.material.base[0], this.material.base[1], this.material.base[2]);
     gl.uniform1f(u.dark, this.material.dark);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

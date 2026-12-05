@@ -1,6 +1,6 @@
 // Dream: page logic. Password gate, telling a dream by voice or text, driving the render scene by scene, player and journal.
 
-import { Device, LOOKS, MATERIALS } from './device.js';
+import { Device, LOOKS, MATERIALS, DEFAULT_LOOK } from './device.js';
 import { Player } from './player.js';
 import { Recorder } from './recorder.js';
 import { exportFilm, saveFrame, canExport } from './export.js';
@@ -34,7 +34,7 @@ const state = {
   posters: new Map(),
   films: new Map(),
   sound: store.get('sound', '1') === '1',
-  look: LOOKS[store.get('look', 'mocny')] ? store.get('look', 'mocny') : 'mocny',
+  look: LOOKS[store.get('look', DEFAULT_LOOK)] ? store.get('look', DEFAULT_LOOK) : DEFAULT_LOOK,
   material: MATERIALS[store.get('material', 'beton')] ? store.get('material', 'beton') : 'beton',
   playing: false,
   touched: false,
