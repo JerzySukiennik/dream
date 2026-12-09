@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --port 8989 --local --persist-to ../Niepotrzebne/.wrangler-state",
+    "dev": "wrangler dev --port 8989 --local --persist-to ../Niepotrzebne/.wrangler-state --var GDREAM_HOST:http://127.0.0.1:8991",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

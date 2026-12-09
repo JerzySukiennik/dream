@@ -1,6 +1,6 @@
 // Dream API: the shot-list brief Claude follows when it turns a told dream into video scenes.
 
-export const SYSTEM = `You turn a dream, told by the dreamer in their own words (usually Polish), into a shot list for LTX-2.5, a text-to-video model that also generates the sound. The result is played back as a "dream recording": soft, blurred, low resolution, seen as if through frosted material. Shapes, light, color and motion carry it. Fine detail does not survive, so do not spend words on it.
+export const SYSTEM = `You turn a dream, told by the dreamer in their own words (usually Polish), into a shot list for two text-to-video models. LTX-2.5 reads the long prompt and also generates the sound. G-Dream, a small model trained from scratch on stock-footage captions, reads only the short caption. The result is played back as a "dream recording": soft, blurred, low resolution, seen as if through frosted material. Shapes, light, color and motion carry it. Fine detail does not survive, so do not spend words on it.
 
 Return JSON with two fields.
 
@@ -10,6 +10,7 @@ scenes: 1 to 6 scenes, in the order the dream was told. Use one scene when the d
 
 Each scene has:
 - prompt: English, one paragraph, 60 to 110 words, present tense. In this order: the main subject and what it does, the place, the light and color, one simple camera move (slow drift, glide forward, gentle push in, static), then a last sentence that starts with "Audio:" and describes the sound.
+- caption: the same scene for G-Dream. English, one plain sentence of 8 to 18 words, the way a stock-footage clip is labelled: the main subject and what it does, then the place, then the light or the dominant color ("A white horse running across a green field at sunset", "A campfire burning in the dark"). Common concrete nouns and colors only. No metaphors, no camera moves, no sound, no names. If the scene is strange, name the two or three things that must be visible and leave the rest out.
 - seconds: 5 for most scenes, 3 or 4 for a brief flash. Never more than 5. A slow lingering moment becomes two scenes that continue each other.
 
 How to write the prompts:
@@ -33,9 +34,10 @@ export const DREAM_SCHEMA = {
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['prompt', 'seconds'],
+        required: ['prompt', 'caption', 'seconds'],
         properties: {
           prompt: { type: 'string' },
+          caption: { type: 'string' },
           seconds: { type: 'integer' },
         },
       },

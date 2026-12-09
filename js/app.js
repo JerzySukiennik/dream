@@ -15,7 +15,7 @@ const el = {
   playBtn: $('playBtn'), soundBtn: $('soundBtn'), saveBtn: $('saveBtn'), frameBtn: $('frameBtn'), textBtn: $('textBtn'), retryBtn: $('retryBtn'), delBtn: $('delBtn'),
   told: $('told'), toldText: $('toldText'), toldScenes: $('toldScenes'),
   journal: $('journal'), dreams: $('dreams'), journalEmpty: $('journalEmpty'), newBtn: $('newBtn'),
-  lookBtn: $('lookBtn'), lookMenu: $('lookMenu'), lookSeg: $('lookSeg'), matSeg: $('matSeg'), lockBtn: $('lockBtn'),
+  lookBtn: $('lookBtn'), lookMenu: $('lookMenu'), lookSeg: $('lookSeg'), matSeg: $('matSeg'), engineLabel: $('engineLabel'), engineSeg: $('engineSeg'), lockBtn: $('lockBtn'),
   confirm: $('confirm'), confirmText: $('confirmText'), confirmNo: $('confirmNo'), confirmYes: $('confirmYes'),
 };
 
@@ -25,8 +25,12 @@ const store = {
   del: (k) => { try { localStorage.removeItem(`dream.${k}`); } catch (e) { return; } },
 };
 
+const ENGINES = { gdream: { label: 'G-Dream' }, space: { label: 'LTX-2.5' } };
+
 const state = {
   token: store.get('token', ''),
+  engines: [],
+  engine: store.get('engine', ''),
   dreams: [],
   runner: null,
   current: null,
@@ -53,6 +57,7 @@ const fmtTime = new Intl.DateTimeFormat('pl-PL', { hour: '2-digit', minute: '2-d
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isPending = (d) => d.status === 'queued' || d.status === 'running';
 const onKaggle = (d) => Boolean(d.media && d.media.engine === 'kaggle');
+const isOurs = (d) => Boolean(d.media && d.media.engine === 'gdream');
 const find = (id) => state.dreams.find((d) => d.id === id);
 
 function applyLook() {
@@ -140,6 +145,9 @@ async function boot() {
   new ResizeObserver(() => device.resize()).observe(el.canvas);
   try {
     const s = await api('/api/state');
+    state.engines = (s.engines || []).filter((id) => ENGINES[id]);
+    if (!state.engines.includes(state.engine)) state.engine = state.engines[0] || '';
+    buildMenu();
     if (!s.claimed) openGate(true);
     else if (!s.authed) openGate(false);
     else await enter();
@@ -338,13 +346,13 @@ async function openDream(id, autoplay) {
   if (!d) { openCompose(false); return; }
   stopFilm();
   state.current = id;
-  el.dreamDate.textContent = fmtDate.format(new Date(d.created));
+  el.dreamDate.textContent = `${fmtDate.format(new Date(d.created))}${isOurs(d) ? ' · G-Dream' : ''}`;
   el.dreamTitle.textContent = d.title || 'Sen';
   el.told.hidden = true;
   el.textBtn.setAttribute('aria-expanded', 'false');
   const ready = d.status === 'ready';
   el.playBtn.hidden = !ready;
-  el.soundBtn.hidden = !ready;
+  el.soundBtn.hidden = !ready || isOurs(d);
   el.saveBtn.hidden = !ready || !canExport();
   el.frameBtn.hidden = !ready;
   el.retryBtn.hidden = d.status !== 'failed';
@@ -433,9 +441,10 @@ el.textBtn.addEventListener('click', async () => {
     if (state.current !== id) return;
     el.toldText.textContent = state.detail[id].text;
     el.toldScenes.textContent = '';
+    const short = isOurs(find(id) || state.detail[id]);
     for (const s of state.detail[id].scenes) {
       const li = document.createElement('li');
-      li.textContent = s.prompt;
+      li.textContent = (short && s.caption) || s.prompt;
       el.toldScenes.appendChild(li);
     }
     el.told.hidden = false;
@@ -483,7 +492,7 @@ el.saveBtn.addEventListener('click', async () => {
 
 el.retryBtn.addEventListener('click', async () => {
   try {
-    await api(`/api/dreams/${state.current}/retry`, { method: 'POST' });
+    await api(`/api/dreams/${state.current}/retry`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ engine: state.engine }) });
     await refresh();
     openDream(state.current, false);
   } catch (e) {
@@ -573,7 +582,7 @@ el.go.addEventListener('click', async () => {
   syncGo();
   device.show(2);
   try {
-    const r = await api('/api/dreams', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) });
+    const r = await api('/api/dreams', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, engine: state.engine }) });
     el.text.value = '';
     state.dreams.unshift(r.dream);
     state.detail[r.dream.id] = r.dream;
@@ -606,6 +615,9 @@ function buildMenu() {
   };
   fill(el.lookSeg, LOOKS, 'look');
   fill(el.matSeg, MATERIALS, 'material');
+  fill(el.engineSeg, Object.fromEntries(state.engines.map((id) => [id, ENGINES[id]])), 'engine');
+  el.engineLabel.hidden = state.engines.length < 2;
+  el.engineSeg.hidden = state.engines.length < 2;
 }
 el.lookBtn.addEventListener('click', (e) => {
   e.stopPropagation();

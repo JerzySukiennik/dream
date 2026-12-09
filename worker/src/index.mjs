@@ -1,9 +1,10 @@
-// Dream API: password-protected dream journal, speech-to-text, scene writing with Claude, and film rendering scene by scene (LTX-2.5 Space first, Kaggle GPU runner as the second engine). Keys stay in the Worker.
+// Dream API: password-protected dream journal, speech-to-text, scene writing with Claude, and film rendering scene by scene (G-Dream, our own model, or the LTX-2.5 Space; Kaggle GPU runner as the fallback engine). Keys stay in the Worker.
 
 import Anthropic from '@anthropic-ai/sdk';
 import { SYSTEM, DREAM_SCHEMA } from './prompt.mjs';
 import { pushRunner, runnerStatus, gpuQuota, hasKaggle } from './kaggle.mjs';
 import { renderScene, hasSpace, sceneSeconds, SCENE_SIZE } from './space.mjs';
+import { renderGdream, hasGdream, GDREAM_SECONDS, GDREAM_SIZE } from './gdream.mjs';
 
 const MODEL = 'claude-opus-5-5';
 const STT_MODELS = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
@@ -19,7 +20,14 @@ const MAX_POSTER = 400 * 1024;
 const MAX_SCENES = 6;
 const LOCK_MS = 300000;
 const ON_KAGGLE = `media LIKE '%"engine":"kaggle"%'`;
-const ON_SPACE = `(media IS NULL OR media NOT LIKE '%"engine":"kaggle"%')`;
+const ON_LOOP = `(media IS NULL OR media NOT LIKE '%"engine":"kaggle"%')`;
+
+const loopEngines = (env) => [hasGdream(env) && 'gdream', hasSpace(env) && 'space'].filter(Boolean);
+function startMedia(env, want) {
+  const list = loopEngines(env);
+  if (!list.length) return JSON.stringify({ engine: 'kaggle' });
+  return JSON.stringify({ engine: list.includes(want) ? want : list[0], done: 0 });
+}
 
 const SCHEMA_SQL = [
   'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)',
@@ -206,7 +214,7 @@ async function director(env, text) {
         if (res.stop_reason === 'max_tokens') throw Object.assign(new Error('Sen wyszedł za długi. Skróć opis.'), { code: 'too_big' });
         const plan = JSON.parse(res.content.filter((b) => b.type === 'text').map((b) => b.text).join(''));
         const scenes = (plan.scenes || [])
-          .map((s) => ({ prompt: String(s.prompt || '').trim().slice(0, 1400), seconds: Math.min(8, Math.max(4, Math.round(Number(s.seconds) || 5))) }))
+          .map((s) => ({ prompt: String(s.prompt || '').trim().slice(0, 1400), caption: String(s.caption || '').trim().slice(0, 240), seconds: Math.min(8, Math.max(4, Math.round(Number(s.seconds) || 5))) }))
           .filter((s) => s.prompt.length > 20)
           .slice(0, 6);
         if (!scenes.length) throw Object.assign(new Error('Z tego opisu nie wyszła żadna scena. Dopisz, co widziałeś.'), { code: 'empty' });
@@ -289,10 +297,11 @@ async function ensureRunner(env) {
 
 async function advance(env, id) {
   const now = Date.now();
-  const row = await env.DB.prepare(`UPDATE dreams SET status = 'running', stage_at = ?1 WHERE id = ?2 AND (status = 'queued' OR (status = 'running' AND stage_at < ?3)) AND ${ON_SPACE} RETURNING *`).bind(now, id, now - LOCK_MS).first();
+  const row = await env.DB.prepare(`UPDATE dreams SET status = 'running', stage_at = ?1 WHERE id = ?2 AND (status = 'queued' OR (status = 'running' AND stage_at < ?3)) AND ${ON_LOOP} RETURNING *`).bind(now, id, now - LOCK_MS).first();
   if (!row) return 4;
   const scenes = JSON.parse(row.scenes || '[]');
   const info = row.media ? JSON.parse(row.media) : { engine: 'space', done: 0 };
+  const ours = info.engine === 'gdream';
   const i = info.done || 0;
   const label = (k) => `scene:${Math.min(k, scenes.length)}/${scenes.length}`;
   if (info.until > now) {
@@ -303,21 +312,27 @@ async function advance(env, id) {
   delete info.exact;
   await env.DB.prepare('UPDATE dreams SET stage = ? WHERE id = ?').bind(label(i + 1), id).run();
   try {
-    const film = await renderScene(env, scenes[i].prompt, scenes[i].seconds);
+    const film = ours ? await renderGdream(env, scenes[i]) : await renderScene(env, scenes[i].prompt, scenes[i].seconds);
     if (film.byteLength > MAX_VIDEO) throw Object.assign(new Error('scene too big'), { code: 'space' });
     await env.MEDIA.put(`video/${id}/${i}`, film);
-    if (Date.now() - (Number(await metaGet(env, 'space_day')) || 0) > 86400000) await metaSet(env, 'space_day', now);
+    if (!ours && Date.now() - (Number(await metaGet(env, 'space_day')) || 0) > 86400000) await metaSet(env, 'space_day', now);
     info.done = i + 1;
     info.bytes = (info.bytes || 0) + film.byteLength;
     if (info.done < scenes.length) {
       await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = ?, stage_at = ?, attempts = 0, media = ? WHERE id = ?").bind(label(i + 2), Date.now(), JSON.stringify(info), id).run();
       return 0;
     }
-    const done = { engine: 'space', n: scenes.length, seconds: scenes.reduce((a, x) => a + sceneSeconds(x.seconds), 0), width: SCENE_SIZE[0], height: SCENE_SIZE[1], bytes: info.bytes, took: Math.round((Date.now() - row.created) / 1000) };
+    const size = ours ? GDREAM_SIZE : SCENE_SIZE;
+    const seconds = ours ? scenes.length * GDREAM_SECONDS : scenes.reduce((a, x) => a + sceneSeconds(x.seconds), 0);
+    const done = { engine: ours ? 'gdream' : 'space', n: scenes.length, seconds, width: size[0], height: size[1], bytes: info.bytes, took: Math.round((Date.now() - row.created) / 1000) };
     await env.DB.prepare("UPDATE dreams SET status = 'ready', stage = 'ready', stage_at = ?, error = NULL, media = ? WHERE id = ?").bind(Date.now(), JSON.stringify(done), id).run();
     return 0;
   } catch (e) {
     console.log('advance', id, e.message);
+    if (e.code === 'offline') {
+      await env.DB.prepare("UPDATE dreams SET status = 'failed', error = 'G-Dream jest wyłączony. Włącz go albo wybierz inny model i spróbuj ponownie.', stage_at = ? WHERE id = ?").bind(Date.now(), id).run();
+      return 0;
+    }
     if (e.code === 'quota') {
       if (hasKaggle(env)) {
         await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ?, attempts = 0, media = ? WHERE id = ?").bind(Date.now(), JSON.stringify({ engine: 'kaggle' }), id).run();
@@ -340,17 +355,17 @@ async function advance(env, id) {
 }
 
 async function advanceQueue(env) {
-  if (!hasSpace(env)) return;
+  if (!loopEngines(env).length) return;
   const until = Date.now() + 240000;
   while (Date.now() < until) {
-    const next = await env.DB.prepare(`SELECT id FROM dreams WHERE status = 'queued' AND ${ON_SPACE} ORDER BY created LIMIT 1`).first();
+    const next = await env.DB.prepare(`SELECT id FROM dreams WHERE status = 'queued' AND ${ON_LOOP} ORDER BY created LIMIT 1`).first();
     if (!next) return;
     if ((await advance(env, next.id)) > 10) return;
   }
 }
 
 async function advanceDream(req, env, ctx, id) {
-  const wait = hasSpace(env) ? await advance(env, id) : 8;
+  const wait = loopEngines(env).length ? await advance(env, id) : 8;
   const row = await env.DB.prepare('SELECT * FROM dreams WHERE id = ?').bind(id).first();
   if (!row) return fail(req, 'Nie ma takiego snu.', 404);
   return json(req, { dream: publicDream(row, false), wait });
@@ -371,8 +386,7 @@ async function createDream(req, env, ctx) {
   }
   const id = rand(8);
   const now = Date.now();
-  const engine = hasSpace(env) ? null : JSON.stringify({ engine: 'kaggle' });
-  await env.DB.prepare("INSERT INTO dreams (id, created, text, title, scenes, status, stage, stage_at, media) VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)").bind(id, now, text, plan.title, JSON.stringify(plan.scenes), now, engine).run();
+  await env.DB.prepare("INSERT INTO dreams (id, created, text, title, scenes, status, stage, stage_at, media) VALUES (?, ?, ?, ?, ?, 'queued', 'queued', ?, ?)").bind(id, now, text, plan.title, JSON.stringify(plan.scenes), now, startMedia(env, String(p.engine || ''))).run();
   ctx.waitUntil(ensureRunner(env).catch((e) => console.log('ensureRunner', e.message)));
   const row = await env.DB.prepare('SELECT * FROM dreams WHERE id = ?').bind(id).first();
   return json(req, { dream: publicDream(row, true) });
@@ -404,8 +418,10 @@ async function deleteDream(req, env, id) {
 
 async function retryDream(req, env, ctx, id) {
   const now = Date.now();
-  const engine = hasSpace(env) ? null : JSON.stringify({ engine: 'kaggle' });
-  await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ?, attempts = 0, error = NULL, media = ? WHERE id = ? AND status = 'failed'").bind(now, engine, id).run();
+  const p = await req.json().catch(() => ({}));
+  const old = await env.DB.prepare("SELECT media FROM dreams WHERE id = ? AND status = 'failed'").bind(id).first();
+  const was = old && old.media ? JSON.parse(old.media).engine : '';
+  await env.DB.prepare("UPDATE dreams SET status = 'queued', stage = 'queued', stage_at = ?, attempts = 0, error = NULL, media = ? WHERE id = ? AND status = 'failed'").bind(now, startMedia(env, String(p.engine || was || '')), id).run();
   await metaSet(env, 'push_streak', 0);
   ctx.waitUntil(ensureRunner(env).catch((e) => console.log('ensureRunner', e.message)));
   return getDream(req, env, ctx, id);
@@ -490,7 +506,7 @@ async function route(req, env, ctx) {
   if (!path.startsWith('/api/')) return fail(req, 'not found', 404);
   await init(env);
 
-  if (path === '/api/state' && m === 'GET') return json(req, { claimed: Boolean(await metaGet(env, 'pw_hash')), authed: await userOk(req, env) });
+  if (path === '/api/state' && m === 'GET') return json(req, { claimed: Boolean(await metaGet(env, 'pw_hash')), authed: await userOk(req, env), engines: loopEngines(env) });
   if (path === '/api/claim' && m === 'POST') return claim(req, env);
   if (path === '/api/login' && m === 'POST') return login(req, env);
 
