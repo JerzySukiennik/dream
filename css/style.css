@@ -70,7 +70,7 @@ main { max-width: 1040px; margin: 0 auto; padding: 0 22px 80px; }
 .slab-hit:focus-visible, .chip:focus-visible, .primary:focus-visible, .mic:focus-visible, .icon:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 .stage.rise .slab { animation: rise .9s var(--ease) both; }
 
-.panel, .gate { max-width: 640px; margin: 0 auto; text-align: center; }
+.panel { max-width: 640px; margin: 0 auto; text-align: center; }
 .display { margin: 0; font: 400 clamp(34px, 6.4vw, 58px)/1.06 var(--serif); letter-spacing: -.012em; text-wrap: balance; }
 .quiet { margin: 10px 0 0; color: var(--dim); font-size: 14px; }
 .date { margin: 0 0 10px; letter-spacing: .04em; text-transform: uppercase; font-size: 12px; }
@@ -86,8 +86,7 @@ main { max-width: 1040px; margin: 0 auto; padding: 0 22px 80px; }
 .enter > *:nth-child(5) { animation-delay: .24s; }
 .enter .display { animation-name: unveil; animation-duration: .9s; }
 
-.gate form, .composer { margin-top: 26px; }
-.gate form { display: flex; gap: 10px; justify-content: center; }
+.composer { margin-top: 26px; }
 input[type="password"], textarea {
   font: inherit;
   color: var(--ink);

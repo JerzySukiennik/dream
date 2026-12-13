@@ -1,0 +1,17 @@
+{
+  "name": "dream-api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8989 --local --persist-to ../Niepotrzebne/.wrangler-state --var SPACE_HOST:https://lightricks-ltx-2-5.hf.space",
+    "deploy": "wrangler deploy",
+    "model:local": "node upload-model.mjs ../../AIe/G-Dream/Niepotrzebne/web --local",
+    "model:remote": "node upload-model.mjs ../../AIe/G-Dream/Niepotrzebne/web --remote"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "latest"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

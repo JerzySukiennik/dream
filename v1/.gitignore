@@ -1,0 +1,7 @@
+node_modules/
+.env
+.dev.vars
+.wrangler/
+Niepotrzebne/
+.claude/
+.DS_Store

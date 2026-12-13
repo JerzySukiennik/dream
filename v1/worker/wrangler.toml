@@ -1,0 +1,22 @@
+name = "dream-api"
+main = "src/index.mjs"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+USER_DREAMS = "6"
+IP_DREAMS = "12"
+DAILY_DREAMS = "80"
+IP_USERS = "20"
+USER_STT = "40"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dream"
+database_id = "39f00eeb-7ed1-43a2-b7dc-6c469dd36d61"
+
+[[kv_namespaces]]
+binding = "MEDIA"
+id = "91b71b15a7684392a5e92c3fd80cae9c"
