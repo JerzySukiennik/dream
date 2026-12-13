@@ -1,4 +1,4 @@
-// Dream: WebGL renderer of the recorder slab. The film (or a procedural light while listening and developing) is softened, given a haze and shown through the grain of the material.
+// Dream: WebGL renderer of the recorder slab. The film (or a procedural light while listening and developing) is softened, given a haze and shown through the grain of the material, or shown untouched in a clean window.
 
 const VERT = `
 attribute vec2 a;
@@ -16,7 +16,9 @@ uniform float time;
 uniform float level;
 uniform vec2 crop;
 uniform vec2 texel;
+uniform float sharp;
 vec3 pick(sampler2D t, vec2 uv) {
+  if (sharp > 0.5) return texture2D(t, uv).rgb;
   return (texture2D(t, uv + texel * vec2(-0.5, -0.5)).rgb + texture2D(t, uv + texel * vec2(0.5, -0.5)).rgb
         + texture2D(t, uv + texel * vec2(-0.5, 0.5)).rgb + texture2D(t, uv + texel * vec2(0.5, 0.5)).rgb) * 0.25;
 }
@@ -81,6 +83,7 @@ uniform float halo;
 uniform float dim;
 uniform vec3 base;
 uniform float dark;
+uniform float raw;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float noise(vec2 p) {
   vec2 i = floor(p), f = fract(p);
@@ -115,6 +118,10 @@ void main() {
   float mask = smoothstep(feather, -feather * 1.6, sd);
   vec2 uv = clamp(p / (scr * 2.0) + 0.5, 0.0, 1.0);
   vec3 c = texture2D(light, uv).rgb;
+  if (raw > 0.5) {
+    gl_FragColor = vec4(mix(mat * g, c, mask * power) * alpha, alpha);
+    return;
+  }
   vec3 h = texture2D(haze, uv).rgb;
   c = mix(c, max(c, h), halo);
   c = mix(c, h, halo * 0.2);
@@ -132,6 +139,7 @@ void main() {
 }`;
 
 export const LOOKS = {
+  surowy: { label: 'Bez rozmycia', width: 0, passes: [], halo: 0, sat: 1.0, gain: 1.0, grain: 0.25, feather: 0.0015, raw: true },
   ostry: { label: 'Czysty', width: 960, passes: [], halo: 0, sat: 1.12, gain: 1.0, grain: 0.25, feather: 0.02 },
   sen: { label: 'Sen', width: 512, passes: [1.0], halo: 0.5, sat: 1.3, gain: 1.04, grain: 0.45, feather: 0.032 },
   mgla: { label: 'Mgła', width: 384, passes: [1.0, 1.8], halo: 0.6, sat: 1.42, gain: 1.06, grain: 0.6, feather: 0.045 },
@@ -147,6 +155,7 @@ const SCREEN = [SLAB_ASPECT * 0.5 - 0.14, 0.375];
 const HAZE_PASSES = [1.0, 2.0, 3.0];
 const IDLE_DIM = 0.42;
 const FILM_DIM = 0.24;
+const RAW_MAX = 2560;
 
 export class Device {
   constructor(canvas) {
@@ -171,6 +180,7 @@ export class Device {
     this.t0 = performance.now();
     this.onFrame = null;
     this.pixelWidth = null;
+    this.crisp = false;
 
     const quad = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, quad);
@@ -238,7 +248,7 @@ export class Device {
 
   sizeTargets() {
     const gl = this.gl;
-    const w = this.look.width;
+    const w = this.look.raw ? Math.max(64, Math.min(RAW_MAX, Math.round((this.canvas.width * SCREEN[0] * 2) / SLAB_ASPECT))) : this.look.width;
     const h = Math.max(8, Math.round((w * SCREEN[1]) / SCREEN[0]));
     if (this.fboSize[0] === w && this.fboSize[1] === h) return;
     this.fboSize = [w, h];
@@ -352,6 +362,19 @@ export class Device {
     if (mode === 3 && this.source && ready(this.source)) {
       try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.source); } catch (e) { mode = 2; }
     }
+    const film = mode === 3;
+    const raw = film && Boolean(this.look.raw);
+    const crisp = raw && this.sourceSize[0] * 2 <= fw;
+    if (crisp !== this.crisp) {
+      this.crisp = crisp;
+      const f = crisp ? gl.NEAREST : gl.LINEAR;
+      for (const [unit, tex] of [[gl.TEXTURE1, this.srcTex2], [gl.TEXTURE0, this.srcTex]]) {
+        gl.activeTexture(unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+      }
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo[0].fb);
     gl.viewport(0, 0, fw, fh);
@@ -367,12 +390,12 @@ export class Device {
     const crop = srcAspect > scrAspect ? [scrAspect / srcAspect, 1] : [1, srcAspect / scrAspect];
     gl.uniform2f(this.pSource.u.crop, crop[0], crop[1]);
     gl.uniform2f(this.pSource.u.texel, 1 / fw, 1 / fh);
+    gl.uniform1f(this.pSource.u.sharp, raw ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
     let read = 0;
     gl.useProgram(this.pBlur.p);
     gl.uniform1i(this.pBlur.u.tex, 0);
-    const film = mode === 3;
     const passes = film ? this.look.passes : [1.0, 2.2, 3.4].map((s) => (s * fw) / 112);
     for (const s of passes) {
       for (const dir of [[s / fw, 0], [0, s / fh]]) {
@@ -425,6 +448,7 @@ export class Device {
     gl.uniform1f(u.dim, this.dim);
     gl.uniform3f(u.base, this.material.base[0], this.material.base[1], this.material.base[2]);
     gl.uniform1f(u.dark, this.material.dark);
+    gl.uniform1f(u.raw, raw ? 1 : 0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 }
